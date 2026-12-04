@@ -22,5 +22,11 @@
     "@semantic-release/release-notes-generator": "^14.1.1",
     "conventional-changelog-conventionalcommits": "^9.3.1",
     "semantic-release": "^25.0.5"
-  }
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.0"
+  },
+  "workspaces": [
+    ".github/npm-publish-disabled"
+  ]
 }
