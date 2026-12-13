@@ -84,7 +84,7 @@ async def test_unique_id_is_stable_across_rename_and_station_change() -> None:
 
     assert first.unique_id == "stable-location-id_temperature_now"
     assert second.unique_id == first.unique_id
-    assert first.device_info["identifiers"] == {
+    assert first.device_info.identifiers == {
         ("smhi_weather_context", "stable-location-id")
     }
 

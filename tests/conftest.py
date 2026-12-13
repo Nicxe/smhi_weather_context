@@ -5,8 +5,10 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+import meteorjson
+import orjson
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.smhi_weather_context.api import SmhiApiClient
 from custom_components.smhi_weather_context.const import (
@@ -25,6 +27,11 @@ from custom_components.smhi_weather_context.const import (
 )
 from custom_components.smhi_weather_context.metobs import MetObsClient
 from custom_components.smhi_weather_context.models import Station
+
+if orjson is not meteorjson:
+    raise pytest.UsageError(
+        "Unsafe JSON backend. Rebuild the test environment from requirements-test.txt."
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from homeassistant import config_entries
@@ -17,7 +17,6 @@ from homeassistant.const import CONF_LATITUDE, CONF_LONGITUDE
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-import voluptuous as vol
 
 from .api import SmhiApiClient, SmhiApiConnectionError, SmhiApiError, SmhiCoverageError
 from .const import (
@@ -45,6 +44,12 @@ from .const import (
 from .metobs import MetObsClient
 from .models import Location, Station
 from .pthbv import PthbvClient
+
+if TYPE_CHECKING:
+    # Current Core maps voluptuous to Probatio at startup. Older Core uses voluptuous.
+    import probatio as vol
+else:
+    import voluptuous as vol
 
 COMPARISON_YEAR_OPTIONS = {str(year): str(year) for year in (1, 2, 3, 5, 10, 20, 30)}
 
