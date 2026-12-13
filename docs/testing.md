@@ -34,7 +34,7 @@ Slutgrinden kördes i den verifierade utvecklingsinstansen och omfattade install
 
 ## Reproducerbar lokal miljö
 
-Workflows, Ruff och mypy är harmoniserade för Python 3.14, samma huvudversion som Home Assistant Core 2026.9.0 i målmiljön.
+Tester och typkontroll använder samma version av Home Assistants officiella testpaket via `requirements-test.txt`. Core 2026.12.2 kräver minst Python 3.14.2. Använd en ny virtuell miljö så att det tidigare testpaketet inte laddas samtidigt.
 
 Exempel på isolerad miljö:
 
@@ -43,13 +43,13 @@ python3.14 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install \
-  pytest-homeassistant-custom-component==0.13.307 \
+  -r requirements-test.txt \
   pytest-cov==7.0.0 \
   ruff==0.15.4 \
   mypy==1.19.1
 ```
 
-Versionspinnarna speglar de lokala workflowfilerna 2026-09-03 och ska omverifieras när arbetet återupptas.
+Vid start kontrollerar testerna att Home Assistants omdirigering från `orjson` till `meteorjson` är aktiv.
 
 ## Lokala kommandon
 

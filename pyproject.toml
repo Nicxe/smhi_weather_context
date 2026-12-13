@@ -2,7 +2,8 @@
 asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["."]
-addopts = "--strict-markers --strict-config"
+# Let Home Assistant install its httpx alias before respx is imported.
+addopts = "--strict-markers --strict-config -p no:respx"
 
 [tool.coverage.run]
 branch = true
