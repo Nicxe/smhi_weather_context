@@ -62,9 +62,9 @@ def verify_configuration() -> None:
     dependencies = package.get("devDependencies")
     if (
         not isinstance(dependencies, dict)
-        or dependencies.get("@nicxe/semantic-release-config") != "^1.2.3"
+        or dependencies.get("@nicxe/semantic-release-config") != "^1.6.0"
     ):
-        raise ValueError("package.json must use @nicxe/semantic-release-config ^1.2.3")
+        raise ValueError("package.json must use @nicxe/semantic-release-config ^1.6.0")
 
     config_path = ROOT / "release.config.cjs"
     try:
