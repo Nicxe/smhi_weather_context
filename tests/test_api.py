@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from threading import get_ident
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiohttp import ClientConnectionError, ClientPayloadError
@@ -95,9 +98,13 @@ class FakeContent:
 class InterruptedContent:
     """Simulate a response body that fails after publication starts."""
 
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
     async def iter_chunked(self, _size: int) -> AsyncIterator[bytes]:
         yield b'{"partial":'
-        raise ClientPayloadError("connection closed")
+        await asyncio.sleep(0)
+        raise self.error
 
 
 class FakeResponse:
@@ -181,6 +188,27 @@ async def test_client_requests_gzip_without_automatic_redirects() -> None:
     _, kwargs = session.calls[0]
     assert kwargs["allow_redirects"] is False
     assert kwargs["headers"] == {"Accept-Encoding": "gzip"}
+
+
+@pytest.mark.asyncio
+async def test_large_json_decoded_outside_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep JSON parsing for multi-year responses off the main HA thread."""
+    loop_thread = get_ident()
+    original_loads = api_module.json.loads
+    data = b'{"values":[' + b"1," * 100_000 + b"2]}"
+    response = FakeResponse(
+        200, body=data, headers={"Content-Type": "application/json"}
+    )
+
+    def decode(payload: bytearray) -> dict:
+        assert get_ident() != loop_thread
+        return original_loads(payload)
+
+    monkeypatch.setattr(api_module, "json", SimpleNamespace(loads=decode))
+    result = await SmhiApiClient(FakeSession(response)).async_get_json(PTHBV_URL)
+    assert len(result["values"]) == 100_001
 
 
 @pytest.mark.asyncio
@@ -278,6 +306,12 @@ async def test_client_rejects_oversized_stream_without_length(
     [
         (b"{}", "text/html", "content type"),
         (b"not-json", "application/json", "invalid JSON"),
+        pytest.param(
+            b'{"v":' + b"1" * 10_000 + b"}",
+            "application/json",
+            "invalid JSON",
+            id="integer-over-decoder-limit",
+        ),
         (b"[]", "application/json", "root is not an object"),
     ],
 )
@@ -347,12 +381,15 @@ async def test_client_rejects_non_success_statuses(status: int) -> None:
 
 
 @pytest.mark.asyncio
-async def test_client_normalizes_interrupted_response_body() -> None:
+@pytest.mark.parametrize("error", [ClientPayloadError, TimeoutError])
+async def test_client_normalizes_interrupted_response_body(
+    error: type[Exception],
+) -> None:
     response = FakeResponse(
         200,
         headers={"Content-Type": "application/json"},
     )
-    response.content = InterruptedContent()
+    response.content = InterruptedContent(error())
 
     with pytest.raises(SmhiApiConnectionError, match="interrupted"):
         await SmhiApiClient(FakeSession(response)).async_get_json(METOBS_URL)
@@ -361,9 +398,12 @@ async def test_client_normalizes_interrupted_response_body() -> None:
 
 
 @pytest.mark.asyncio
-async def test_text_client_normalizes_interrupted_response_body() -> None:
+@pytest.mark.parametrize("error", [ClientPayloadError, TimeoutError])
+async def test_text_client_normalizes_interrupted_response_body(
+    error: type[Exception],
+) -> None:
     response = FakeResponse(200, headers={"Content-Type": "text/csv"})
-    response.content = InterruptedContent()
+    response.content = InterruptedContent(error())
 
     with pytest.raises(SmhiApiConnectionError, match="interrupted"):
         await SmhiApiClient(FakeSession(response)).async_get_text(METOBS_URL)
@@ -372,15 +412,24 @@ async def test_text_client_normalizes_interrupted_response_body() -> None:
 
 
 @pytest.mark.asyncio
+async def test_client_releases_response_when_background_refresh_is_cancelled() -> None:
+    response = FakeResponse(200, headers={"Content-Type": "application/json"})
+    response.content = InterruptedContent(asyncio.CancelledError())
+    session = FakeSession(response)
+    with pytest.raises(asyncio.CancelledError):
+        await SmhiApiClient(session).async_get_json(PTHBV_URL)
+    assert response.released
+    assert len(session.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ClientConnectionError, TimeoutError])
 async def test_client_normalizes_connection_failures(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
 ) -> None:
     monkeypatch.setattr(api_module.asyncio, "sleep", AsyncMock())
-    session = FakeSession(
-        ClientConnectionError("offline"),
-        ClientConnectionError("offline"),
-        ClientConnectionError("offline"),
-    )
+    session = FakeSession(*(error("offline") for _ in range(3)))
 
     with pytest.raises(SmhiApiConnectionError, match="Could not reach"):
         await SmhiApiClient(session).async_get_json(METOBS_URL)
+    assert len(session.calls) == 3

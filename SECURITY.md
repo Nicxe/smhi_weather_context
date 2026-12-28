@@ -7,10 +7,11 @@ made available as a beta when live Home Assistant or SMHI validation is needed.
 
 ## Reporting a vulnerability
 
-Use GitHub private vulnerability reporting once the repository is published.
-Until then, report vulnerabilities privately to the maintainer. Do not include
-precise coordinates, Home Assistant URLs, access tokens, credentials, raw cache
-files, or unredacted diagnostics in a public issue.
+Open the repository's [Security page](https://github.com/Nicxe/smhi_weather_context/security)
+and select **Report a vulnerability** if available. If the option is missing,
+ask the maintainer for a private contact channel without disclosing details.
+Keep precise coordinates, Home Assistant URLs, access tokens, credentials,
+raw cache files and unredacted diagnostics out of public issues.
 
 Include the affected version, the user-visible impact, and the smallest safe
 reproduction available. Public disclosure should wait until a fix or an agreed

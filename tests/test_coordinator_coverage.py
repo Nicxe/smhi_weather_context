@@ -13,6 +13,7 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 import pytest
 from test_pthbv import complete_pthbv
 
+from custom_components.smhi_weather_context import coordinator as coordinator_module
 from custom_components.smhi_weather_context.api import SmhiApiError
 from custom_components.smhi_weather_context.const import (
     ATTRIBUTION,
@@ -88,7 +89,12 @@ def _coordinator(
         async_corrected_archive=AsyncMock(),
     )
     pthbv = SimpleNamespace(async_daily=AsyncMock())
-    cache = SimpleNamespace(async_get=AsyncMock(), async_set=AsyncMock())
+    cache = SimpleNamespace(
+        async_get=AsyncMock(return_value=None),
+        async_set=AsyncMock(
+            side_effect=lambda *_args: coordinator_module.datetime.now(UTC)
+        ),
+    )
     coordinator = SmhiWeatherContextCoordinator(
         _Hass(),
         config_entry=_Entry(),
@@ -119,10 +125,15 @@ def _history_for_years(target: datetime, values: range) -> list[Observation]:
     return observations
 
 
-def _record(payload: str, *, days_old: int = 0) -> CacheRecord:
+def _archive(value: float) -> str:
+    """One historical sample in the Swedish midnight hour of January 15."""
+    return f"Datum;Tid (UTC);Varde;Kvalitet\n2024-01-14;23:30:00;{value};G"
+
+
+def _record(payload: str) -> CacheRecord:
     return CacheRecord(
         payload=payload,
-        stored_at=datetime.now(UTC) - timedelta(days=days_old),
+        stored_at=datetime.now(UTC) - timedelta(days=1),
         metadata={},
     )
 
@@ -173,7 +184,7 @@ async def test_station_validation_is_throttled_and_tracks_each_kind() -> None:
         await coordinator._async_validate_stations()
 
     assert metobs.async_validate_station.await_count == 4
-    assert coordinator._invalid_station_kinds == {"wind"}
+    assert coordinator._invalid_sources == {"wind_direction"}
     clear_issue.assert_called_once_with(
         coordinator.hass, "entry-coordinator-coverage", "temperature"
     )
@@ -199,24 +210,25 @@ async def test_invalid_wind_is_isolated_from_valid_temperature() -> None:
     coordinator, metobs, _, _ = _coordinator(
         options=_options(temperature=True, wind=True)
     )
-    coordinator._invalid_station_kinds.add("wind")
-    target = coordinator._target_for_year(_target(), 2025)
-    assert target is not None
+    coordinator._invalid_sources.update({"wind_speed", "wind_direction", "wind_gust"})
+    target = _target()
     metobs.async_latest_day.return_value = ([_observation(target, 5.0)], {})
-    coordinator._history_date = target.date()
+    metobs.async_corrected_archive.return_value = _archive(1.0)
 
     with patch(
-        "custom_components.smhi_weather_context.coordinator.completed_local_hour",
-        return_value=target,
-    ):
+        "custom_components.smhi_weather_context.coordinator.datetime", wraps=datetime
+    ) as clock:
+        clock.now.return_value = target.astimezone(UTC) + timedelta(hours=1)
         data = await coordinator._async_build_data()
 
     assert data.values["temperature_now"] == 5.0
+    assert data.values["temperature_same_hour_1_year"] == 1.0
     assert all(
         data.source_status[key].error == "StationUnavailable"
         for key in ("wind_speed", "wind_direction", "wind_gust")
     )
     metobs.async_latest_day.assert_awaited_once_with(PARAM_TEMPERATURE, 71420)
+    metobs.async_corrected_archive.assert_awaited_once_with(PARAM_TEMPERATURE, 71420)
 
 
 async def test_all_requested_current_sources_can_fail_together() -> None:
@@ -246,15 +258,16 @@ async def test_build_reloads_history_and_keeps_partial_wind_metrics() -> None:
         raise SmhiApiError("partial wind outage")
 
     metobs.async_latest_day.side_effect = _latest
-    coordinator._async_load_history = AsyncMock()
+    metobs.async_corrected_archive.return_value = _archive(2.0)
 
     with patch(
-        "custom_components.smhi_weather_context.coordinator.completed_local_hour",
-        return_value=target,
-    ):
+        "custom_components.smhi_weather_context.coordinator.datetime", wraps=datetime
+    ) as clock:
+        clock.now.return_value = target.astimezone(UTC) + timedelta(hours=1)
         data = await coordinator._async_build_data()
 
-    coordinator._async_load_history.assert_awaited_once_with(target)
+    metobs.async_corrected_archive.assert_awaited_once_with(PARAM_WIND_SPEED, 72420)
+    assert data.values["wind_same_hour_1_year"] == 2.0
     assert data.values["wind_speed_now"] == 4.5
     assert data.values["smhi_last_observation"] == speed.time
     assert data.values["wind_direction"] is None
@@ -264,175 +277,257 @@ async def test_build_reloads_history_and_keeps_partial_wind_metrics() -> None:
 
 
 async def test_history_loads_temperature_wind_and_climate_sources() -> None:
-    """A successful daily refresh maps all three history products."""
-    coordinator, _, _, _ = _coordinator(
+    """A successful daily refresh maps the four independent history products."""
+    coordinator, metobs, pthbv, cache = _coordinator(
         options=_options(temperature=True, wind=True, climate=True, precipitation=True)
     )
     target = _target()
-    temperature_history = [_observation(_target(2024), 1.0)]
-    wind_history = [_observation(_target(2024), 2.0)]
-    climate = {
-        "dates": ["1991-01-15", "1992-01-15"],
-        "point_values": [{"t": [3.0, 4.0], "p": [5.0, 6.0]}],
-    }
-    coordinator._async_archive = AsyncMock(side_effect=["temperature", "wind"])
-    coordinator._async_pthbv = AsyncMock(return_value=climate)
-    coordinator.hass.async_add_executor_job = AsyncMock(
-        side_effect=[temperature_history, wind_history]
+
+    async def archive(parameter: int, station: int) -> str:
+        return {
+            (PARAM_TEMPERATURE, 71420): _archive(1.0),
+            (PARAM_WIND_SPEED, 72420): _archive(2.0),
+        }[parameter, station]
+
+    async def daily(_location, start, end, **kwargs):
+        series = complete_pthbv(start, end)
+        point = series["point_values"][0]
+        if start == 1991:
+            assert end == 2020
+            assert kwargs == {"precipitation": True}
+            point["p"] = [5.0] * len(series["dates"])
+        else:
+            assert (start, end) == (1961, 2024)
+            assert kwargs == {"precipitation_only": True}
+            del point["t"]
+            point["p"] = [6.0] * len(series["dates"])
+        return series
+
+    metobs.async_corrected_archive.side_effect = archive
+    pthbv.async_daily.side_effect = daily
+    await coordinator._async_load_history(target, target.date())
+
+    assert coordinator._temperature_history == [_observation(_target(2024), 1.0)]
+    assert coordinator._wind_history == [_observation(_target(2024), 2.0)]
+    assert coordinator._climate_values == dict.fromkeys(range(1991, 2021), 12.1)
+    assert coordinator._precipitation_normals == dict.fromkeys(range(1991, 2021), 5.0)
+    assert coordinator._precipitation_values == dict.fromkeys(range(1961, 2025), 6.0)
+    assert coordinator._history_dates == dict.fromkeys(
+        ("temperature", "wind", "climate", "precipitation_history"), target.date()
     )
-
-    await coordinator._async_load_history(target)
-
-    assert coordinator._temperature_history == temperature_history
-    assert coordinator._wind_history == wind_history
-    assert coordinator._climate_values == {1991: 3.0, 1992: 4.0}
-    assert coordinator._precipitation_values == {1991: 5.0, 1992: 6.0}
-    assert coordinator._history_date == target.date()
     assert all(status.available for status in coordinator._history_status.values())
+    assert cache.async_set.await_count == 4
 
 
 async def test_failed_history_is_retried_on_next_refresh(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A failed history source leaves the date unset so the next cycle retries it."""
+    """Retry only the failed source with increasing delays, logging each transition."""
     caplog.set_level(logging.INFO)
-    coordinator, _, _, _ = _coordinator(options=_options())
+    coordinator, metobs, _, _ = _coordinator(options=_options(wind=True))
     target = _target()
-    coordinator._async_archive = AsyncMock(
-        side_effect=[
-            SmhiApiError("offline"),
-            SmhiApiError("still offline"),
-            "valid archive",
-        ]
-    )
-    coordinator.hass.async_add_executor_job = AsyncMock(return_value=[])
+    delays = (30, 60, 120, 240, 360, 360)
+    attempts = 0
 
-    await coordinator._async_load_history(target)
-    assert coordinator._history_date is None
-    assert coordinator._history_status["temperature"].error == "SmhiApiError"
+    async def archive(parameter: int, station: int) -> str:
+        nonlocal attempts
+        if parameter == PARAM_WIND_SPEED:
+            return _archive(2.0)
+        attempts += 1
+        if attempts <= len(delays):
+            raise SmhiApiError("offline")
+        return _archive(1.0)
 
-    await coordinator._async_load_history(target)
-    assert coordinator._history_date is None
+    metobs.async_corrected_archive.side_effect = archive
+    with patch(
+        "custom_components.smhi_weather_context.coordinator.datetime", wraps=datetime
+    ) as clock:
+        now = target.astimezone(UTC) + timedelta(hours=1)
+        for index, delay in enumerate(delays, start=1):
+            clock.now.return_value = now
+            await coordinator._async_load_history(target, target.date())
+            assert coordinator._history_dates == {"wind": target.date()}
+            assert coordinator._history_status["temperature"].error == "SmhiApiError"
+            assert attempts == index
+            now += timedelta(minutes=delay)
+            clock.now.return_value = now - timedelta(seconds=1)
+            await coordinator._async_load_history(target, target.date())
+            assert attempts == index
+        clock.now.return_value = now
+        await coordinator._async_load_history(target, target.date())
 
-    await coordinator._async_load_history(target)
-    assert coordinator._history_date == target.date()
+    assert not coordinator._history_retries
+    assert coordinator._history_dates["temperature"] == target.date()
     assert coordinator._history_status["temperature"].available
-    assert coordinator._async_archive.await_count == 3
+    assert coordinator._temperature_history == [_observation(_target(2024), 1.0)]
+    assert metobs.async_corrected_archive.await_count == len(delays) + 2
     assert (
         caplog.messages.count("SMHI temperature history is unavailable (SmhiApiError)")
         == 1
     )
-    assert "SMHI temperature history is available again" in caplog.messages
+    assert caplog.messages.count("SMHI temperature history is available again") == 1
 
 
 @pytest.mark.parametrize("error", [ValueError("bad csv"), TypeError("bad schema")])
 async def test_history_parse_failure_is_retryable(error: Exception) -> None:
-    """Malformed cached history is rejected and never marks the date complete."""
-    coordinator, _, _, _ = _coordinator(options=_options())
-    coordinator._async_archive = AsyncMock(return_value="invalid archive")
-    coordinator.hass.async_add_executor_job = AsyncMock(side_effect=error)
+    """Malformed history is never cached or marked complete."""
+    coordinator, metobs, _, cache = _coordinator(options=_options())
+    metobs.async_corrected_archive.return_value = _archive(1.0)
+    target = _target()
+    with patch.object(coordinator.hass, "async_add_executor_job", side_effect=error):
+        await coordinator._async_load_history(target, target.date())
 
-    await coordinator._async_load_history(_target())
-
-    assert coordinator._history_date is None
+    assert "temperature" not in coordinator._history_dates
     assert coordinator._history_status["temperature"].error == "HistoryValidationError"
+    assert "temperature" in coordinator._history_retries
+    cache.async_set.assert_not_awaited()
+
+
+async def test_history_cache_write_error_leaves_independent_wind_available() -> None:
+    """A failed cache write is classified separately from malformed source data."""
+    coordinator, metobs, _, cache = _coordinator(options=_options(wind=True))
+    metobs.async_corrected_archive.return_value = _archive(2.0)
+
+    async def save(_key, _payload, metadata):
+        if metadata["parameter"] == PARAM_TEMPERATURE:
+            raise OSError("private cache path")
+        return datetime.now(UTC)
+
+    cache.async_set.side_effect = save
+    target = _target()
+    await coordinator._async_load_history(target, target.date())
+
+    assert coordinator._history_dates == {"wind": target.date()}
+    assert coordinator._history_status["temperature"].error == "HistoryCacheError"
+    assert coordinator._wind_history == [_observation(_target(2024), 2.0)]
+    assert "private cache path" not in repr(coordinator.source_status)
 
 
 async def test_history_with_only_invalid_stations_completes_without_tasks() -> None:
     """Invalid station kinds are skipped instead of causing source I/O."""
-    coordinator, _, _, _ = _coordinator(options=_options(temperature=True, wind=True))
-    coordinator._invalid_station_kinds.update({"temperature", "wind"})
+    coordinator, metobs, _, cache = _coordinator(options=_options(wind=True))
+    coordinator._invalid_sources.update(
+        {"temperature", "wind_speed", "wind_direction", "wind_gust"}
+    )
     target = _target()
 
-    await coordinator._async_load_history(target)
+    await coordinator._async_load_history(target, target.date())
 
-    assert coordinator._history_date == target.date()
+    assert coordinator._history_dates == {}
     assert coordinator._history_status == {}
+    assert coordinator._history_retries == {}
+    cache.async_get.assert_not_awaited()
+    metobs.async_corrected_archive.assert_not_awaited()
 
 
 async def test_archive_cache_fresh_fetch_write_and_total_failure() -> None:
     """Archive caching covers fresh hits, validated writes, and no-fallback errors."""
-    fresh_coordinator, fresh_metobs, _, fresh_cache = _coordinator(options=_options())
-    fresh_cache.async_get.return_value = _record("fresh")
+    coordinator, metobs, _, cache = _coordinator(options=_options())
+    reader = coordinator._reader
+    day = _target().date()
+    record = _record(_archive(1.0))
+    now = datetime.now(UTC)
+    cache.async_get.return_value = record
 
-    assert (
-        await fresh_coordinator._async_archive("archive", PARAM_TEMPERATURE, 71420)
-        == "fresh"
+    cached = await reader.async_archive("temperature", day, now)
+    assert cached.observations == [_observation(_target(2024), 1.0)]
+    assert cached.retrieved_at == record.stored_at
+    metobs.async_corrected_archive.assert_not_awaited()
+    cache.async_set.assert_not_awaited()
+
+    cache.async_get.return_value = None
+    metobs.async_corrected_archive.return_value = _archive(2.0)
+    downloaded = await reader.async_archive("temperature", day, now)
+    assert downloaded.observations == [_observation(_target(2024), 2.0)]
+    assert not downloaded.from_cache
+    assert downloaded.retrieved_at is not None
+    cache.async_set.assert_awaited_once_with(
+        "temperature_archive_71420",
+        _archive(2.0),
+        {"parameter": PARAM_TEMPERATURE, "station_id": 71420},
     )
-    fresh_metobs.async_corrected_archive.assert_not_awaited()
 
-    write_coordinator, write_metobs, _, write_cache = _coordinator(options=_options())
-    write_cache.async_get.return_value = None
-    write_metobs.async_corrected_archive.return_value = "downloaded"
-
-    assert (
-        await write_coordinator._async_archive("archive", PARAM_TEMPERATURE, 71420)
-        == "downloaded"
-    )
-    write_cache.async_set.assert_awaited_once_with(
-        "archive", "downloaded", {"parameter": PARAM_TEMPERATURE, "station_id": 71420}
-    )
-
-    failed_coordinator, failed_metobs, _, failed_cache = _coordinator(
-        options=_options()
-    )
-    failed_cache.async_get.side_effect = [None, None]
-    failed_metobs.async_corrected_archive.side_effect = SmhiApiError("offline")
-
+    metobs.async_corrected_archive.side_effect = SmhiApiError("offline")
     with pytest.raises(SmhiApiError, match="offline"):
-        await failed_coordinator._async_archive("archive", PARAM_TEMPERATURE, 71420)
+        await reader.async_archive("temperature", day, now)
+    cache.async_set.assert_awaited_once()
 
 
-async def test_pthbv_cache_fresh_fetch_write_and_total_failure() -> None:
-    """PTHBV caching follows the same fresh, write, and stale-fallback contract."""
-    target = _target()
-    payload = complete_pthbv(1961, target.year - 1)
-    encoded = json.dumps(payload)
-    fresh_coordinator, _, fresh_pthbv, fresh_cache = _coordinator(
-        options=_options(temperature=False, climate=True)
-    )
-    fresh_cache.async_get.return_value = _record(encoded)
-
-    assert await fresh_coordinator._async_pthbv(target) == payload
-    fresh_pthbv.async_daily.assert_not_awaited()
-
-    invalid_coordinator, _, invalid_pthbv, invalid_cache = _coordinator(
-        options=_options(temperature=False, climate=True)
-    )
-    invalid_cache.async_get.return_value = _record("[]")
-    invalid_pthbv.async_daily.return_value = payload
-
-    assert await invalid_coordinator._async_pthbv(target) == payload
-    invalid_pthbv.async_daily.assert_awaited_once()
-
-    write_coordinator, _, write_pthbv, write_cache = _coordinator(
+@pytest.mark.parametrize("normals", [True, False])
+async def test_pthbv_cache_fresh_fetch_write_and_total_failure(normals: bool) -> None:
+    """PTHBV products have separate validated caches, requests and date ranges."""
+    coordinator, _, client, cache = _coordinator(
         options=_options(temperature=False, climate=True, precipitation=True)
     )
-    write_cache.async_get.return_value = None
-    write_pthbv.async_daily.return_value = payload
+    day = _target().date()
+    start, end = (1991, 2020) if normals else (1961, 2024)
+    product = "normal" if normals else "precipitation"
+    key = f"pthbv_{product}_57.7000_11.9700_p1_{start}_{end}"
+    payload = complete_pthbv(start, end)
+    if not normals:
+        del payload["point_values"][0]["t"]
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    record = _record(encoded)
+    now = datetime.now(UTC)
+    cache.async_get.return_value = record
+    load = coordinator._reader.async_climate
 
-    assert await write_coordinator._async_pthbv(target) == payload
-    write_pthbv.async_daily.assert_awaited_once_with(
-        write_coordinator.options.location,
-        1961,
-        2024,
-        precipitation=True,
+    cached = await load(day, now, normals=normals)
+    cache.async_get.assert_awaited_once_with(key)
+    assert cached.temperatures == (
+        dict.fromkeys(range(1991, 2021), 12.1) if normals else {}
     )
-    cached_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    write_cache.async_set.assert_awaited_once_with(
-        "pthbv_daily_57.7000_11.9700_p1_through_2024",
-        cached_payload,
-        {"source": "PTHBV"},
-    )
+    assert cached.precipitation == dict.fromkeys(range(start, end + 1), 0.0)
+    assert cached.retrieved_at == record.stored_at
+    client.async_daily.assert_not_awaited()
+    cache.async_set.assert_not_awaited()
 
-    failed_coordinator, _, failed_pthbv, failed_cache = _coordinator(
-        options=_options(temperature=False, climate=True)
+    cache.async_get.return_value = _record("[]")
+    client.async_daily.return_value = payload
+    downloaded = await load(day, now, normals=normals)
+    assert downloaded.temperatures == cached.temperatures
+    assert downloaded.precipitation == cached.precipitation
+    assert not downloaded.from_cache
+    assert downloaded.retrieved_at is not None
+    kwargs = {"precipitation": True} if normals else {"precipitation_only": True}
+    client.async_daily.assert_awaited_once_with(
+        coordinator.options.location, start, end, **kwargs
     )
-    failed_cache.async_get.side_effect = [None, None]
-    failed_pthbv.async_daily.side_effect = SmhiApiError("offline")
+    cache.async_set.assert_awaited_once_with(key, encoded, {"source": "PTHBV"})
 
+    cache.async_get.return_value = None
+    client.async_daily.side_effect = SmhiApiError("offline")
     with pytest.raises(SmhiApiError, match="offline"):
-        await failed_coordinator._async_pthbv(target)
+        await load(day, now, normals=normals)
+    cache.async_set.assert_awaited_once()
+
+
+async def test_legacy_precipitation_cache_uses_only_fixed_normal_period() -> None:
+    """The full legacy archive must not redefine the 1991-2020 normal."""
+    coordinator, _, client, cache = _coordinator(
+        options=_options(temperature=False, climate=True, precipitation=True)
+    )
+    target = _target()
+    payload = complete_pthbv(1961, 2024)
+    payload["point_values"][0]["p"] = [
+        3.0 if "1991" <= day[:4] <= "2020" else 8.0 for day in payload["dates"]
+    ]
+    record = _record(json.dumps(payload))
+
+    async def cached(key: str):
+        return record if key.endswith("_through_2024") else None
+
+    cache.async_get.side_effect = cached
+    await coordinator._async_load_history(target, target.date())
+    data = WeatherContextData()
+    coordinator._populate_climate(data, target)
+
+    assert data.values["precipitation_climate_normal"] == 3.0
+    assert data.attributes["precipitation_climate_normal"]["sample_count"] == 30
+    assert data.values["precipitation_10_year_mean"] == 5.0
+    assert data.values["precipitation_historical_max"] == 8.0
+    client.async_daily.assert_not_awaited()
+    cache.async_set.assert_not_awaited()
 
 
 async def test_temperature_metrics_cover_complete_and_leap_missing_history() -> None:
@@ -480,6 +575,9 @@ async def test_climate_and_precipitation_metrics_cover_full_and_missing_data() -
     )
     target = _target()
     coordinator._climate_values = dict.fromkeys(range(1991, 2021), 10.0)
+    coordinator._precipitation_normals = {
+        year: float(year - 1990) for year in range(1991, 2021)
+    }
     coordinator._precipitation_values = {
         year: float(year - 1990) for year in range(1991, 2025)
     }

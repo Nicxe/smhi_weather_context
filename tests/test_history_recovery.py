@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 import json
 import logging
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 from test_coordinator import _coordinator, _options
@@ -31,23 +30,19 @@ from custom_components.smhi_weather_context.models import (
     Observation,
     WeatherContextData,
 )
-from custom_components.smhi_weather_context.pthbv import values_for_calendar_date
 from custom_components.smhi_weather_context.storage import CacheRecord
 
 pytestmark = pytest.mark.asyncio
 
 DAY_A = datetime(2026, 9, 3, 10, tzinfo=UTC)
 DAY_B = DAY_A + timedelta(days=1)
-HISTORY_SOURCES = ("temperature_history", "wind_history", "climate")
+HISTORY_SOURCES = (
+    "temperature_history",
+    "wind_history",
+    "climate",
+    "precipitation_history",
+)
 PRIVATE_DETAIL = "private-provider-response-detail"
-
-
-@pytest.fixture
-def clock() -> Iterator[Mock]:
-    """Freeze only the coordinator clock; keep real datetime parsing available."""
-    with patch.object(coordinator_module, "datetime", wraps=datetime) as frozen:
-        frozen.now.return_value = DAY_A
-        yield frozen
 
 
 def _climate_payload() -> dict[str, Any]:
@@ -77,7 +72,6 @@ def _ready(
     *,
     temperature: bool = True,
     wind: bool = True,
-    validate_cache: bool = False,
 ) -> tuple[
     SmhiWeatherContextCoordinator, SimpleNamespace, SimpleNamespace, SimpleNamespace
 ]:
@@ -89,9 +83,6 @@ def _ready(
     cache.async_get.return_value = None
     metobs.async_corrected_archive.return_value = _archive_payload()
     pthbv.async_daily.return_value = _climate_payload()
-    if not validate_cache:
-        # Compact fixtures isolate coordinator recovery from full-series validation.
-        coordinator._async_pthbv = pthbv.async_daily
 
     async def _current(_parameter: int, _station_id: int):
         target = completed_local_hour(clock.now.return_value)
@@ -122,7 +113,13 @@ def _fail_source(metobs: SimpleNamespace, pthbv: SimpleNamespace, source: str) -
         return metobs.async_corrected_archive.return_value
 
     metobs.async_corrected_archive.side_effect = _archive
-    pthbv.async_daily.side_effect = error if source == "climate" else None
+
+    async def _daily(_location, start, _end, **_kwargs):
+        if source == ("climate" if start == 1991 else "precipitation_history"):
+            raise error
+        return pthbv.async_daily.return_value
+
+    pthbv.async_daily.side_effect = _daily
 
 
 def _assert_empty_climate(
@@ -176,7 +173,7 @@ async def test_day_change_clears_all_derived_values_before_failed_retrieval(
     assert failed.source_status["wind_speed"].available
     assert failed.values["smhi_last_historical_update"] == DAY_A
     assert failed.values["smhi_data_fresh"] is False
-    assert coordinator._history_date is None
+    assert not coordinator._history_dates
     for source in HISTORY_SOURCES:
         status = failed.source_status[source]
         assert not status.available
@@ -198,59 +195,53 @@ async def test_climate_failure_is_atomic_and_retries_with_once_only_logs(
     first = await _build_at(coordinator, clock, DAY_A)
     assert first.values["temperature_climate_normal"] == 10.0
     assert first.values["precipitation_climate_normal"] == 2.0
-    if failure == "http_503":
-        pthbv.async_daily.side_effect = SmhiApiUnavailableError(
-            PRIVATE_DETAIL, http_status=503
-        )
-    elif failure == "response_mismatch":
-        pthbv.async_daily.side_effect = SmhiApiResponseError(
-            "PTHBV values do not match dates"
-        )
-    else:
-        # The temperature vector is valid; precipitation raises during extraction.
-        pthbv.async_daily.return_value["point_values"][0]["p"] = None
 
-    def _extract(data, month, day, variable):
-        if variable == "p":
-            # Temperature must not be published until precipitation also validates.
-            assert coordinator._climate_values == {}
-            assert coordinator._precipitation_values == {}
-        return values_for_calendar_date(data, month, day, variable)
+    async def failing_normals(_location, start, _end, **_kwargs):
+        if start == 1961:
+            return _climate_payload()
+        if failure == "http_503":
+            raise SmhiApiUnavailableError(PRIVATE_DETAIL, http_status=503)
+        if failure == "response_mismatch":
+            raise SmhiApiResponseError("PTHBV values do not match dates")
+        data = _climate_payload()
+        data["point_values"][0]["p"] = None
+        return data
 
-    with patch.object(
-        coordinator_module, "values_for_calendar_date", side_effect=_extract
-    ) as extract:
-        for attempt in (DAY_B, DAY_B + timedelta(minutes=15)):
-            failed = await _build_at(coordinator, clock, attempt)
-            _assert_empty_climate(coordinator, failed)
-            status = failed.source_status["climate"]
-            assert not status.available
-            assert status.last_attempt == attempt
-            assert status.last_success == DAY_A
-            assert status.http_status == (503 if failure == "http_503" else None)
-            assert (
-                status.error
-                == {
-                    "http_503": "SmhiApiUnavailableError",
-                    "response_mismatch": "SmhiApiResponseError",
-                    "precipitation_validation": "HistoryValidationError",
-                }[failure]
-            )
-            assert failed.values["smhi_last_historical_update"] == DAY_A
-            assert coordinator._history_date is None
-        if failure != "precipitation_validation":
-            extract.assert_not_called()
-        else:
-            assert [call.args[3] for call in extract.call_args_list] == [
-                "t",
-                "p",
-                "t",
-                "p",
-            ]
+    pthbv.async_daily.side_effect = failing_normals
+    for attempt in (DAY_B, DAY_B + timedelta(minutes=30)):
+        failed = await _build_at(coordinator, clock, attempt)
+        assert not coordinator._climate_values
+        assert not coordinator._precipitation_normals
+        assert failed.values["temperature_climate_normal"] is None
+        assert failed.values["temperature_climate_anomaly"] is None
+        # The independent precipitation archive can still supply its normal.
+        assert failed.values["precipitation_climate_normal"] == 4.0
+        assert failed.values["precipitation_10_year_mean"] == 4.0
+        status = failed.source_status["climate"]
+        assert not status.available
+        assert status.last_attempt == attempt
+        assert status.last_success == DAY_A
+        assert status.http_status == (503 if failure == "http_503" else None)
+        assert (
+            status.error
+            == {
+                "http_503": "SmhiApiUnavailableError",
+                "response_mismatch": "SmhiApiResponseError",
+                "precipitation_validation": "HistoryValidationError",
+            }[failure]
+        )
+        assert failed.values["smhi_last_historical_update"] == DAY_A
+        assert "climate" not in coordinator._history_dates
 
     pthbv.async_daily.side_effect = None
     pthbv.async_daily.return_value = _climate_payload()
-    recovered_at = DAY_B + timedelta(minutes=30)
+    # The second outage backs off for an hour. Only the missing product retries.
+    waiting = await _build_at(coordinator, clock, DAY_B + timedelta(minutes=60))
+    assert waiting.source_status["climate"].last_attempt == DAY_B + timedelta(
+        minutes=30
+    )
+    assert pthbv.async_daily.await_count == 5
+    recovered_at = DAY_B + timedelta(minutes=90)
     recovered = await _build_at(coordinator, clock, recovered_at)
     assert recovered.values["temperature_climate_normal"] == 20.0
     assert recovered.values["precipitation_climate_normal"] == 4.0
@@ -259,10 +250,12 @@ async def test_climate_failure_is_atomic_and_retries_with_once_only_logs(
     assert recovered.source_status["climate"].last_success == recovered_at
     assert recovered.source_status["climate"].last_attempt == recovered_at
     assert recovered.source_status["climate"].error is None
-    assert coordinator._history_date == completed_local_hour(DAY_B).date()
+    assert coordinator._history_dates["climate"] == DAY_B.date()
 
-    unchanged = await _build_at(coordinator, clock, DAY_B + timedelta(minutes=45))
-    assert pthbv.async_daily.await_count == 4
+    unchanged = await _build_at(
+        coordinator, clock, recovered_at + timedelta(minutes=30)
+    )
+    assert pthbv.async_daily.await_count == 6
     assert unchanged.source_status["climate"].last_attempt == recovered_at
     assert unchanged.values["smhi_last_historical_update"] == recovered_at
     records = [r for r in caplog.records if r.name == coordinator_module.__name__]
@@ -298,7 +291,7 @@ async def test_historical_update_requires_every_requested_source(
     partial = await _build_at(coordinator, clock, attempted_at)
 
     assert partial.values["smhi_last_historical_update"] == previous_update
-    assert coordinator._history_date is None
+    assert len(coordinator._history_dates) == 3
     for source in HISTORY_SOURCES:
         status = partial.source_status[source]
         assert status.available == (source != failed_source)
@@ -307,52 +300,49 @@ async def test_historical_update_requires_every_requested_source(
             previous_update if source == failed_source else attempted_at
         )
     if failed_source == "climate":
-        _assert_empty_climate(coordinator, partial)
+        assert partial.values["temperature_climate_normal"] is None
+        assert partial.values["precipitation_10_year_mean"] == (
+            4.0 if previous_success else 2.0
+        )
     else:
         expected_normal = 20.0 if previous_success else 10.0
         assert partial.values["temperature_climate_normal"] == expected_normal
 
     metobs.async_corrected_archive.side_effect = None
     pthbv.async_daily.side_effect = None
-    recovered_at = attempted_at + timedelta(minutes=15)
+    recovered_at = attempted_at + timedelta(minutes=30)
     recovered = await _build_at(coordinator, clock, recovered_at)
     assert recovered.values["smhi_last_historical_update"] == recovered_at
     assert all(recovered.source_status[source].available for source in HISTORY_SOURCES)
-    assert coordinator._history_date == completed_local_hour(attempted_at).date()
+    assert set(coordinator._history_dates.values()) == {attempted_at.date()}
 
 
 @pytest.mark.parametrize("failed_source", HISTORY_SOURCES)
-async def test_same_day_failure_clears_previously_successful_source(
+async def test_same_day_retry_never_refetches_successful_source(
     clock: Mock, failed_source: str
 ) -> None:
-    """A retry must invalidate its failed source even without a date transition."""
+    """Changing availability of an unrelated service must not affect a retry."""
     coordinator, metobs, pthbv, _ = _ready(clock)
     other_failure = "wind_history" if failed_source != "wind_history" else "climate"
     _fail_source(metobs, pthbv, other_failure)
     first = await _build_at(coordinator, clock, DAY_A)
     assert first.source_status[failed_source].available
-    assert coordinator._history_date is None
-    if failed_source == "climate":
-        assert first.values["temperature_climate_normal"] == 10.0
-        assert first.values["precipitation_climate_normal"] == 2.0
-    else:
-        kind = failed_source.removesuffix("_history")
-        assert first.values[f"{kind}_same_hour_1_year"] == 6.0
+    assert not first.source_status[other_failure].available
 
     _fail_source(metobs, pthbv, failed_source)
-    retry_at = DAY_A + timedelta(minutes=15)
-    failed = await _build_at(coordinator, clock, retry_at)
-
-    assert failed.source_status[other_failure].available
-    assert not failed.source_status[failed_source].available
-    assert failed.source_status[failed_source].last_success == DAY_A
-    assert failed.source_status[failed_source].last_attempt == retry_at
-    assert failed.values["smhi_last_historical_update"] is None
-    if failed_source == "climate":
-        _assert_empty_climate(coordinator, failed)
-    else:
-        assert getattr(coordinator, f"_{failed_source}") == []
-        assert failed.values[f"{kind}_same_hour_1_year"] is None
+    retry_at = DAY_A + timedelta(minutes=30)
+    retried = await _build_at(coordinator, clock, retry_at)
+    assert retried.source_status[other_failure].available
+    assert retried.source_status[other_failure].last_attempt == retry_at
+    assert retried.source_status[failed_source] == first.source_status[failed_source]
+    assert retried.values["smhi_last_historical_update"] == retry_at
+    assert retried.values["temperature_climate_normal"] == 10.0
+    assert retried.values["precipitation_climate_normal"] == 2.0
+    assert retried.values["wind_same_hour_1_year"] == 6.0
+    assert retried.values["temperature_same_hour_1_year"] == 6.0
+    assert (
+        metobs.async_corrected_archive.await_count + pthbv.async_daily.await_count == 5
+    )
 
 
 @pytest.mark.parametrize("source", ["temperature_history", "wind_history"])
@@ -436,13 +426,11 @@ async def test_failed_current_temperature_is_not_overwritten_by_successful_archi
 
 
 @pytest.mark.parametrize("stale_fallback", [False, True])
-async def test_validated_cache_refresh_advances_source_success_and_target_date(
+async def test_validated_cache_refresh_advances_only_the_target_date(
     clock: Mock, stale_fallback: bool
 ) -> None:
-    """Cache validation counts as success and recomputes the new calendar date."""
-    coordinator, metobs, pthbv, cache = _ready(
-        clock, temperature=False, wind=False, validate_cache=True
-    )
+    """Recompute the date without inventing a more recent network success."""
+    coordinator, metobs, pthbv, cache = _ready(clock, temperature=False, wind=False)
     payload = complete_pthbv(1961, DAY_A.year - 1)
     point = payload["point_values"][0]
     point["t"] = [20.0 if day.endswith("09-04") else 10.0 for day in payload["dates"]]
@@ -453,8 +441,8 @@ async def test_validated_cache_refresh_advances_source_success_and_target_date(
         metadata={"source": "PTHBV"},
     )
 
-    async def _cached(_key: str, *, max_age: timedelta | None = None):
-        return None if stale_fallback and max_age is not None else cached
+    async def _cached(key: str):
+        return cached if key.endswith("_through_2025") else None
 
     cache.async_get.side_effect = _cached
     pthbv.async_daily.side_effect = SmhiApiUnavailableError(
@@ -462,18 +450,92 @@ async def test_validated_cache_refresh_advances_source_success_and_target_date(
     )
     first = await _build_at(coordinator, clock, DAY_A)
     assert first.values["temperature_climate_normal"] == 10.0
-    assert first.values["smhi_last_historical_update"] == DAY_A
+    assert first.values["smhi_last_historical_update"] == (
+        None if stale_fallback else cached.stored_at
+    )
     second = await _build_at(coordinator, clock, DAY_B)
 
     assert second.values["temperature_climate_normal"] == 20.0
     assert second.values["precipitation_climate_normal"] == 4.0
-    assert second.values["smhi_last_historical_update"] == DAY_B
-    assert second.source_status["climate"].available
-    assert second.source_status["climate"].last_success == DAY_B
-    assert second.source_status["climate"].last_attempt == DAY_B
-    assert second.source_status["climate"].http_status is None
-    assert coordinator._history_date == completed_local_hour(DAY_B).date()
-    assert pthbv.async_daily.await_count == (2 if stale_fallback else 0)
+    assert (
+        second.values["smhi_last_historical_update"]
+        == first.values["smhi_last_historical_update"]
+    )
+    for key in ("climate", "precipitation_history"):
+        status = second.source_status[key]
+        assert status.available
+        assert status.from_cache
+        assert status.stale is stale_fallback
+        assert status.last_success == cached.stored_at
+        assert status.last_update == cached.stored_at
+        assert status.last_attempt == DAY_B
+        assert status.http_status == (503 if stale_fallback else None)
+    assert pthbv.async_daily.await_count == (4 if stale_fallback else 0)
     cache.async_set.assert_not_awaited()
     metobs.async_latest_day.assert_not_awaited()
     metobs.async_corrected_archive.assert_not_awaited()
+
+
+@pytest.mark.parametrize("precipitation", [True, False])
+async def test_new_year_reuses_only_valid_normals_until_latest_year_arrives(
+    clock: Mock, precipitation: bool
+) -> None:
+    """The new file can lag behind Stockholm midnight, including after reload."""
+    coordinator, _, pthbv, cache = _coordinator(
+        options=_options(temperature=False, climate=True, precipitation=precipitation)
+    )
+    old = complete_pthbv(1961, 2025)
+    if not precipitation:
+        old["point_values"][0]["p"] = None
+    old["point_values"][0]["t"] = [
+        7.0 if day.endswith("-01-01") else 1.0 for day in old["dates"]
+    ]
+    record = CacheRecord(
+        payload=json.dumps(old),
+        stored_at=datetime(2026, 12, 24, tzinfo=UTC),
+        metadata={"source": "PTHBV"},
+    )
+
+    async def cached(key: str, **_kwargs):
+        return record if key.endswith("_through_2025") else None
+
+    cache.async_get.side_effect = cached
+    pthbv.async_daily.side_effect = [
+        SmhiApiUnavailableError("HTTP 503", http_status=503),
+        SmhiApiResponseError("PTHBV period is incomplete or unordered"),
+        complete_pthbv(1961, 2026),
+    ]
+    midnight = datetime(2026, 12, 31, 23, 15, tzinfo=UTC)
+    for hours in (0, 1):
+        data = await _build_at(coordinator, clock, midnight + timedelta(hours=hours))
+        assert data.values["temperature_climate_normal"] == 7.0
+        attributes = data.attributes["temperature_climate_normal"]
+        assert attributes["observation_time"].date().isoformat() == "2027-01-01"
+        assert attributes["last_source_update"] == record.stored_at
+        # The cached fixed period is complete, even though 2026 isn't published.
+        assert attributes["data_quality"] == "good"
+        assert data.source_status["climate"].from_cache
+        assert data.source_status["climate"].last_success == record.stored_at
+        assert data.values["smhi_data_fresh"] is not precipitation
+        if precipitation:
+            assert data.source_status["precipitation_history"].http_status == (
+                503 if not hours else None
+            )
+            assert data.values["smhi_last_historical_update"] is None
+            assert data.values["precipitation_climate_normal"] == 0.0
+            assert data.values["precipitation_10_year_mean"] is None
+            assert data.values["precipitation_historical_max"] is None
+        cache.async_set.assert_not_awaited()
+
+    recovered = await _build_at(coordinator, clock, midnight + timedelta(hours=2))
+    assert recovered.values["temperature_climate_normal"] == 7.0
+    assert recovered.values["smhi_data_fresh"]
+    if precipitation:
+        assert recovered.values["precipitation_10_year_mean"] == 0.0
+        assert recovered.values["precipitation_historical_max"] == 0.0
+        cache.async_set.assert_awaited_once()
+        assert cache.async_set.await_args.args[0].endswith("_1961_2026")
+        assert pthbv.async_daily.await_count == 3
+    else:
+        pthbv.async_daily.assert_not_awaited()
+        cache.async_set.assert_not_awaited()

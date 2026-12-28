@@ -10,11 +10,15 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from test_pthbv import complete_pthbv
 
+from custom_components.smhi_weather_context import coordinator as coordinator_module
 from custom_components.smhi_weather_context.api import (
     SmhiApiError,
     SmhiApiUnavailableError,
 )
-from custom_components.smhi_weather_context.calculations import completed_local_hour
+from custom_components.smhi_weather_context.calculations import (
+    LOCAL_TZ,
+    completed_local_hour,
+)
 from custom_components.smhi_weather_context.const import (
     PARAM_TEMPERATURE,
     PARAM_WIND_DIRECTION,
@@ -86,7 +90,12 @@ def _coordinator(
         async_corrected_archive=AsyncMock(),
     )
     pthbv = SimpleNamespace(async_daily=AsyncMock())
-    cache = SimpleNamespace(async_get=AsyncMock(), async_set=AsyncMock())
+    cache = SimpleNamespace(
+        async_get=AsyncMock(return_value=None),
+        async_set=AsyncMock(
+            side_effect=lambda *_args: coordinator_module.datetime.now(UTC)
+        ),
+    )
     coordinator = SmhiWeatherContextCoordinator(
         _Hass(),
         config_entry=_Entry(),
@@ -104,7 +113,7 @@ def _current_observation(value: float, *, age: timedelta = timedelta()) -> Obser
 
 
 def _skip_history_refresh(coordinator: SmhiWeatherContextCoordinator) -> None:
-    coordinator._history_date = completed_local_hour(datetime.now(UTC)).date()
+    coordinator._history_enabled = False
 
 
 async def test_climate_outage_preserves_temperature_and_recovers_on_refresh() -> None:
@@ -113,28 +122,32 @@ async def test_climate_outage_preserves_temperature_and_recovers_on_refresh() ->
     coordinator.enable_history()
     cache.async_get.return_value = None
     metobs.async_latest_day.return_value = ([_current_observation(14.5)], {})
-    target = completed_local_hour(datetime.now(UTC))
+    today = datetime.now(LOCAL_TZ).date()
     climate = {
         "dates": [
-            f"{year}-{target.month:02d}-{target.day:02d}" for year in range(1991, 2021)
+            f"{year}-{today.month:02d}-{today.day:02d}" for year in range(1991, 2021)
         ],
         "point_values": [{"t": [10.0] * 30}],
     }
     pthbv.async_daily.side_effect = [SmhiApiUnavailableError("HTTP 503"), climate]
+    metobs.async_corrected_archive.return_value = (
+        "Datum;Tid (UTC);Varde;Kvalitet\n2025-01-01;00:00:00;3;G"
+    )
     with patch(
-        "custom_components.smhi_weather_context.coordinator.parse_archive_for_dates",
-        return_value=[],
-    ):
+        "custom_components.smhi_weather_context.coordinator.datetime", wraps=datetime
+    ) as clock:
+        clock.now.return_value = datetime.now(UTC)
         first = await coordinator._async_build_data()
         assert first.values["temperature_now"] == 14.5
         assert first.values["temperature_climate_normal"] is None
         assert not coordinator._history_status["climate"].available
-        assert coordinator._history_date is None
+        assert "climate" not in coordinator._history_dates
+        clock.now.return_value += timedelta(minutes=30)
         recovered = await coordinator._async_build_data()
     assert recovered.values["temperature_now"] == 14.5
     assert recovered.values["temperature_climate_normal"] == 10.0
     assert coordinator._history_status["climate"].available
-    assert coordinator._history_date == target.date()
+    assert coordinator._history_dates["climate"] == today
     assert pthbv.async_daily.await_count == 2
 
 
@@ -164,11 +177,83 @@ async def test_partial_current_source_failure_keeps_successful_temperature() -> 
     data = await coordinator._async_build_data()
 
     assert data.values["temperature_now"] == 14.5
-    assert "wind_speed_now" not in data.values
+    assert data.values["wind_speed_now"] is None
+    assert data.attributes["wind_speed_now"]["data_quality"] == "unavailable"
+    assert data.values["wind_direction"] == "S"
+    assert data.values["wind_direction_degrees"] == 180.0
+    assert data.values["wind_gust"] == 7.0
     assert data.source_status["temperature"].available
     assert not data.source_status["wind_speed"].available
     assert data.source_status["wind_speed"].error == "SmhiApiError"
     assert data.values["smhi_data_fresh"] is False
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected", "degrees"),
+    [(0.0, "calm_or_variable", None), (360.0, "N", 360.0)],
+)
+async def test_direction_code_survives_without_speed_or_history(
+    clock, direction, expected, degrees
+) -> None:
+    """Zero means no bearing, even when the wind speed is unknown."""
+    coordinator, metobs, _, _ = _coordinator(
+        options=_options(temperature=False, wind=True)
+    )
+    _skip_history_refresh(coordinator)
+    instant = clock.now.return_value
+    metobs.async_latest_day.side_effect = [
+        SmhiApiError("speed offline"),
+        ([Observation(instant, direction, "Y")], {}),
+        SmhiApiError("gust offline"),
+    ]
+
+    data = await coordinator._async_build_data()
+
+    assert data.values["wind_direction"] == expected
+    assert data.values["wind_direction_degrees"] == degrees
+    assert data.values["smhi_last_observation"] == instant
+    assert data.attributes["wind_direction"]["quality_flag"] == "Y"
+    assert data.attributes["wind_gust"]["data_quality"] == "unavailable"
+    assert not data.values["smhi_data_fresh"]
+
+
+@pytest.mark.parametrize("old_source", ["wind_speed", "wind_direction", "wind_gust"])
+@pytest.mark.parametrize("age", [timedelta(hours=2), timedelta(hours=4)])
+async def test_wind_freshness_and_attributes_are_per_observation(
+    clock, old_source: str, age: timedelta
+) -> None:
+    """Do not label old gusts or directions as good when other data is fresh."""
+    coordinator, metobs, _, _ = _coordinator(
+        options=_options(temperature=False, wind=True)
+    )
+    instant = clock.now.return_value
+    entities = {
+        "wind_speed": ("wind_speed_now",),
+        "wind_direction": ("wind_direction", "wind_direction_degrees"),
+        "wind_gust": ("wind_gust",),
+    }
+    metobs.async_latest_day.side_effect = [
+        ([Observation(instant - age if key == old_source else instant, value)], {})
+        for key, value in zip(entities, [4.5, 90.0, 7.5], strict=True)
+    ]
+    metobs.async_corrected_archive.return_value = (
+        "Datum;Tid (UTC);Varde;Kvalitet\n2025-09-03;09:00:00;3;G"
+    )
+
+    data = await coordinator._async_build_data()
+
+    stale = age > timedelta(hours=2)
+    assert data.values["smhi_data_fresh"] is not stale
+    for source, keys in entities.items():
+        is_stale = source == old_source and stale
+        assert data.source_status[source].stale is is_stale
+        for key in keys:
+            assert data.values[key] is not None
+            attrs = data.attributes[key]
+            assert attrs["data_quality"] == ("stale" if is_stale else "good")
+            assert attrs["observation_time"] == (
+                instant - age if source == old_source else instant
+            )
 
 
 async def test_missing_observation_is_none_and_never_coerced_to_zero() -> None:
@@ -211,8 +296,7 @@ async def test_climate_only_entry_builds_without_any_metobs_request() -> None:
     coordinator, metobs, _, _ = _coordinator(
         options=_options(temperature=False, wind=False, climate=True)
     )
-    target = completed_local_hour(datetime.now(UTC))
-    coordinator._history_date = target.date()
+    _skip_history_refresh(coordinator)
     coordinator._climate_values = {
         year: float(year - 1990) for year in range(1991, 2021)
     }
@@ -221,7 +305,8 @@ async def test_climate_only_entry_builds_without_any_metobs_request() -> None:
 
     assert data.values["temperature_climate_normal"] == 15.5
     assert data.values["temperature_climate_anomaly"] is None
-    assert data.values["smhi_data_fresh"] is True
+    # During initial setup the coordinator has not validated history yet.
+    assert data.values["smhi_data_fresh"] is False
     metobs.async_latest_day.assert_not_awaited()
 
 
@@ -229,19 +314,20 @@ async def test_archive_uses_stale_cache_when_smhi_is_unavailable() -> None:
     """A network failure may fall back to a previously validated archive."""
     coordinator, metobs, _, cache = _coordinator(options=_options())
     stale = CacheRecord(
-        payload="cached corrected archive",
+        payload="Datum;Tid (UTC);Varde;Kvalitet\n2025-01-01;00:00:00;3;G",
         stored_at=datetime.now(UTC) - timedelta(days=60),
         metadata={"station_id": 71420},
     )
-    cache.async_get.side_effect = [None, stale]
+    cache.async_get.return_value = stale
     metobs.async_corrected_archive.side_effect = SmhiApiError("offline")
 
-    result = await coordinator._async_archive(
-        "temperature_archive_71420", PARAM_TEMPERATURE, 71420
+    result = await coordinator._reader.async_archive(
+        "temperature", datetime(2026, 1, 1, tzinfo=UTC).date(), datetime.now(UTC)
     )
-
-    assert result == "cached corrected archive"
-    assert cache.async_get.await_count == 2
+    assert [item.value for item in result.observations] == [3]
+    assert result.retrieved_at == stale.stored_at
+    assert isinstance(result.fallback_error, SmhiApiError)
+    assert cache.async_get.await_count == 1
     cache.async_set.assert_not_awaited()
 
 
@@ -260,9 +346,12 @@ async def test_pthbv_uses_stale_cache_when_smhi_is_unavailable() -> None:
     cache.async_get.side_effect = [None, stale]
     pthbv.async_daily.side_effect = SmhiApiError("offline")
 
-    result = await coordinator._async_pthbv(target)
-
-    assert result == payload
+    result = await coordinator._reader.async_climate(
+        target.date(), datetime.now(UTC), normals=True
+    )
+    assert result.retrieved_at == stale.stored_at
+    assert isinstance(result.fallback_error, SmhiApiError)
+    assert result.temperatures[target.year - 1] == 12.1
     assert cache.async_get.await_count == 2
     cache.async_set.assert_not_awaited()
 
@@ -286,7 +375,11 @@ async def test_invalid_climate_cache_preserves_upstream_http_failure(
     assert data.source_status["climate"].http_status == 503
     assert data.source_status["climate"].last_success is None
     assert not data.source_status["climate"].available
-    assert cache.async_get.await_count == 2
+    assert cache.async_get.await_count == 4
+    assert (
+        cache.async_get.await_args_list[-1].args
+        != cache.async_get.await_args_list[0].args
+    )
     pthbv.async_daily.assert_awaited_once()
     cache.async_set.assert_not_awaited()
 
@@ -310,14 +403,17 @@ async def test_full_climate_cache_is_rederived_for_each_calendar_day() -> None:
     cache.async_get.side_effect = [None, record, None, record]
     pthbv.async_daily.side_effect = SmhiApiUnavailableError("HTTP 503", http_status=503)
     with patch(
-        "custom_components.smhi_weather_context.coordinator.completed_local_hour",
-        side_effect=[target, tomorrow],
-    ):
+        "custom_components.smhi_weather_context.coordinator.datetime", wraps=datetime
+    ) as clock:
+        clock.now.return_value = target.astimezone(UTC) + timedelta(hours=1)
         first = await coordinator._async_build_data()
+        clock.now.return_value = tomorrow.astimezone(UTC) + timedelta(hours=1)
         second = await coordinator._async_build_data()
     assert first.values["temperature_climate_normal"] == 5.0
     assert second.values["temperature_climate_normal"] == 9.0
-    assert coordinator._history_values_date == tomorrow.date()
+    assert second.source_status["climate"].stale
+    assert second.source_status["climate"].last_success == record.stored_at
+    assert second.source_status["climate"].last_update == record.stored_at
     assert second.source_status["climate"].available
     assert pthbv.async_daily.await_count == 2
     cache.async_set.assert_not_awaited()
@@ -343,6 +439,103 @@ async def test_invalid_station_creates_repair_and_marks_source_unavailable() -> 
     assert data.source_status["temperature"].available is False
     assert data.source_status["temperature"].error == "StationUnavailable"
     metobs.async_latest_day.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("invalid", "key"),
+    [
+        (PARAM_WIND_SPEED, "wind_speed"),
+        (PARAM_WIND_DIRECTION, "wind_direction"),
+        (PARAM_WIND_GUST, "wind_gust"),
+    ],
+)
+async def test_invalid_wind_parameter_only_blocks_its_own_data(clock, invalid, key):
+    """Track compatibility per parameter, with one issue per station."""
+    coordinator, metobs, _, _ = _coordinator(
+        options=_options(temperature=False, wind=True)
+    )
+    readings = {
+        PARAM_WIND_SPEED: ("wind_speed_now", 6.0),
+        PARAM_WIND_DIRECTION: ("wind_direction_degrees", 360.0),
+        PARAM_WIND_GUST: ("wind_gust", 9.5),
+    }
+
+    async def latest(parameter, station):
+        return [Observation(clock.now.return_value, readings[parameter][1])], {}
+
+    metobs.async_latest_day.side_effect = latest
+    metobs.async_corrected_archive.return_value = (
+        "Datum;Tid (UTC);Varde;Kvalitet\n2025-09-03;09:00:00;3;G"
+    )
+    with (
+        patch.object(coordinator_module, "async_create_station_issue") as create,
+        patch.object(coordinator_module, "async_clear_station_issue") as clear,
+    ):
+        healthy = await coordinator._async_update_data()
+        assert healthy.values["wind_same_hour_1_year"] == 3.0
+        assert healthy.values["smhi_data_fresh"]
+        metobs.async_latest_day.reset_mock()
+        metobs.async_corrected_archive.reset_mock()
+        clear.reset_mock()
+        clock.now.return_value += timedelta(days=1)
+        metobs.async_validate_station.side_effect = lambda param, station: (
+            param != invalid
+        )
+        broken = await coordinator._async_update_data()
+        create.assert_called_once_with(
+            coordinator.hass, "entry-runtime-qa", "wind", 72420
+        )
+        clear.assert_not_called()
+        assert broken.source_status[key].error == "StationUnavailable"
+        assert not broken.values["smhi_data_fresh"]
+        for param, (sensor, value) in readings.items():
+            assert broken.values[sensor] == (None if param == invalid else value)
+        assert {call.args[0] for call in metobs.async_latest_day.await_args_list} == (
+            set(readings) - {invalid}
+        )
+        if invalid == PARAM_WIND_SPEED:
+            metobs.async_corrected_archive.assert_not_awaited()
+            assert broken.values["wind_same_hour_1_year"] is None
+        else:
+            metobs.async_corrected_archive.assert_awaited_once_with(
+                PARAM_WIND_SPEED, 72420
+            )
+            assert (
+                broken.values["smhi_last_historical_update"] == clock.now.return_value
+            )
+        clock.now.return_value += timedelta(days=1)
+        metobs.async_validate_station.side_effect = None
+        fixed = await coordinator._async_update_data()
+        clear.assert_called_once_with(coordinator.hass, "entry-runtime-qa", "wind")
+        assert fixed.values["smhi_data_fresh"]
+        assert fixed.values[readings[invalid][0]] == readings[invalid][1]
+
+
+async def test_inconclusive_metadata_keeps_all_unconfirmed_observations_live(clock):
+    """A temporary metadata failure must neither hide valid data nor open Repairs."""
+    coordinator, metobs, _, _ = _coordinator(options=_options(wind=True))
+    metobs.async_validate_station.side_effect = [
+        True,
+        SmhiApiUnavailableError("HTTP 503", http_status=503),
+        True,
+        True,
+    ]
+    metobs.async_latest_day.return_value = (
+        [Observation(clock.now.return_value, 2.0)],
+        {},
+    )
+    metobs.async_corrected_archive.return_value = (
+        "Datum;Tid (UTC);Varde;Kvalitet\n2025-09-03;09:00:00;3;G"
+    )
+    with (
+        patch.object(coordinator_module, "async_create_station_issue") as create,
+        patch.object(coordinator_module, "async_clear_station_issue") as clear,
+    ):
+        data = await coordinator._async_update_data()
+    create.assert_not_called()
+    clear.assert_called_once_with(coordinator.hass, "entry-runtime-qa", "temperature")
+    assert data.values["smhi_data_fresh"]
+    assert metobs.async_latest_day.await_count == 4
 
 
 async def test_valid_station_clears_prior_repair() -> None:

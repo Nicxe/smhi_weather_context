@@ -65,7 +65,7 @@ Datum;Tid (UTC);...;Kvalitet
 
 Den får inte förutsätta ett fast radnummer. Tiden är uttryckligen UTC. Arkivet i proben sträckte sig från 1961-01-01 till 2026-06-01 och saknade de senaste ungefär tre månaderna, vilket är normalt för corrected archive och skilt från `latest-day`.
 
-Aktuell implementation läser endast de kalenderdatum och år som behövs för dagens jämförelser. Hela serien exponeras aldrig som Home Assistant-attribut.
+Arkivläsaren kontrollerar rubriken och att minst en rad och minst hälften av de icke-tomma raderna har giltigt format. Den väljer därefter observationer för de efterfrågade svenska dygnen. Ett giltigt arkiv kan sakna observationer för en viss dag. En ny fil som är mindre än hälften så lång som en tidigare validerad fil för samma station och parameter avvisas som misstänkt avkortad. Det är en rimlighetskontroll och garanterar inte att varje år är komplett.
 
 ### Kvalitetskoder
 
@@ -90,7 +90,7 @@ Samma stations-ID kan ha flyttats eller bytt höjd. Detta är en dokumenterad k�
 
 API-specialistens slutsats 2026-09-03 var **GO** för PTHBV som dokumenterad och versionerad källa till klimatperspektivet, särskilt normalperioden 1991–2020.
 
-Exakt kontrakt:
+För normalperioden begär integrationen temperatur (`var=t`) och vid behov nederbörd (`var=p`). För den längre perioden 1961 till och med föregående år begär den enbart nederbörd när funktionen är aktiverad. Följande exempel gäller båda variablerna för normalperioden.
 
 ```text
 GET https://opendata-download-metanalys.smhi.se/api/category/pthbv1g/version/1/geotype/multipoint/from/1991/to/2020/period/daily/data.json?epsg=4326&ll=11.97,57.71&var=p&var=t
@@ -113,7 +113,7 @@ PTHBV beskrivs av SMHI som rikstäckande griddata med cirka 4 × 4 km upplösnin
 
 Klimatnormalen är låst till 1991–2020. Minst 24 verkliga kalenderdagar krävs för aktuell månad/dag. Den 29 februari finns bara åtta prov och blir därför unavailable.
 
-Aktuell kod hämtar en längre PTHBV-serie från 1961 till föregående år för att även kunna ge senare nederbördssammanhang, men klimatnormalens urval filtreras uttryckligen till 1991–2020.
+När nederbörd är aktiverad hämtar integrationen en separat PTHBV-serie från 1961 till och med föregående år. Klimatnormalen avser alltid 1991–2020.
 
 ### Ingen kvalitetsstämpel för färska PTHBV-dygn
 
@@ -137,7 +137,7 @@ PTHBV-svaret saknar kvalitets- och preliminärmarkering. Live-API:t innehöll da
 
 Canonical HTTPS-anrop gav inga redirects. HTTP gav inte en säker redirect till HTTPS, så klienten kräver själv HTTPS och validerar varje redirect.
 
-SMHI publicerar ingen numerisk rate limit i det kontrollerade materialet. Riktlinjen är att cacha, undvika onödiga upprepningar och hämta stora historiska filer sekventiellt och sparsamt.
+SMHI publicerar ingen numerisk rate limit i det kontrollerade materialet. Integrationen begränsar anropen med cache och separata omförsök per källa. Vid en första hämtning kan oberoende källor läsas parallellt.
 
 ## Värdar och nätverksmål
 
@@ -152,7 +152,7 @@ Subdomänsuffix, IP-adresser, alternativa portar, HTTP, cross-host redirects och
 
 ## Licens och attribution
 
-SMHI-data ska attribueras. Källkontrollen 2026-09-03 identifierade Creative Commons Erkännande 4.0 SE i [SMHI:s villkor för användning](https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning). Integrationens entities använder attributionen “Weather and climate data from SMHI”. Bearbetningar, till exempel medel och percentiler, är integrationens beräkningar på SMHI-data.
+SMHI-data ska attribueras. Källkontrollen 2026-09-03 identifierade Creative Commons Erkännande 4.0 SE i [SMHI:s villkor för användning](https://www.smhi.se/data/om-smhis-data/villkor-for-anvandning). Integrationens entiteter anger källan som ”Weather observations and climate context from SMHI”. Bearbetningar, till exempel medel och percentiler, är integrationens beräkningar på SMHI-data.
 
 ## Officiella källor
 
@@ -172,4 +172,4 @@ SMHI-data ska attribueras. Källkontrollen 2026-09-03 identifierade Creative Com
 - Använd MetObs periodens `updated` för att undvika oförändrade arkivhämtningar om kontraktet kan testas stabilt.
 - Mät och dokumentera kvalitetsfördelningen `G`/`Y` i beräkningar utan att fylla entity-attribut med stora serier.
 - Kontraktstesta parsern separat från ordinarie offline-CI.
-- Livejämför entities mot råa SMHI-svar i mål-Home Assistant; detta är ännu inte gjort.
+- Jämför sensorer med motsvarande SMHI-svar i utvecklingsinstansen enligt [testguiden](testing.md).

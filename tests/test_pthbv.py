@@ -8,11 +8,13 @@ from datetime import date, timedelta
 import json
 import math
 from pathlib import Path
+from threading import get_ident
 import traceback
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from custom_components.smhi_weather_context import pthbv as pthbv_module
 from custom_components.smhi_weather_context.api import SmhiApiResponseError
 from custom_components.smhi_weather_context.models import Location
 from custom_components.smhi_weather_context.pthbv import (
@@ -94,6 +96,49 @@ async def test_daily_omits_precipitation_when_not_requested() -> None:
     await PthbvClient(api).async_daily(Location("Göteborg", 57.71, 11.97), 1991, 2020)
 
     assert parse_qs(urlparse(api.urls[0]).query)["var"] == ["t"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("precipitation", [True, False])
+async def test_daily_can_request_only_precipitation(precipitation: bool) -> None:
+    payload = complete_pthbv(1961, 2025)
+    payload["point_values"][0].pop("t")
+    api = StubApi(payload)
+    result = await PthbvClient(api).async_daily(
+        Location("Göteborg", 57.71, 11.97),
+        1961,
+        2025,
+        precipitation=precipitation,
+        precipitation_only=True,
+    )
+    assert result == payload
+    assert len(api.urls) == 1
+    assert parse_qs(urlparse(api.urls[0]).query)["var"] == ["p"]
+
+
+def test_precipitation_only_requires_complete_rainfall_in_combined_cache() -> None:
+    payload = complete_pthbv(1961, 2025)
+    assert validate_daily_data(payload, 1961, 2025, precipitation_only=True) is payload
+    payload["point_values"][0]["p"].pop()
+    with pytest.raises(SmhiApiResponseError, match="values do not match dates"):
+        validate_daily_data(payload, 1961, 2025, precipitation_only=True)
+
+
+@pytest.mark.asyncio
+async def test_daily_validates_in_a_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-year date validation should not delay current observation updates."""
+    loop_thread = get_ident()
+    payload = complete_pthbv()
+
+    def validate(*args, **kwargs):
+        assert get_ident() != loop_thread
+        return validate_daily_data(*args, **kwargs)
+
+    monkeypatch.setattr(pthbv_module, "validate_daily_data", validate)
+    result = await PthbvClient(StubApi(payload)).async_daily(
+        Location("Göteborg", 57.71, 11.97), 1991, 2020
+    )
+    assert result == payload
 
 
 @pytest.mark.asyncio

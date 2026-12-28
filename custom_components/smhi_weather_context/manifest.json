@@ -1,6 +1,7 @@
 {
   "domain": "smhi_weather_context",
   "name": "SMHI Weather Context",
+  "categories": ["weather_alerts"],
   "codeowners": ["@Nicxe"],
   "config_flow": true,
   "documentation": "https://github.com/Nicxe/smhi_weather_context",

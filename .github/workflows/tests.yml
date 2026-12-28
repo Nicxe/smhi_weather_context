@@ -14,9 +14,19 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  tests:
-    name: Home Assistant tests and coverage
+  matrix:
+    name: Home Assistant ${{ matrix.core }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - core: "2026.9.0"
+            requirements: requirements-test-min.txt
+          - core: "2026.12.2"
+            requirements: requirements-test-hadev.txt
+          - core: "2026.12.3"
+            requirements: requirements-test.txt
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
@@ -24,13 +34,13 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: requirements-test.txt
+          cache-dependency-path: ${{ matrix.requirements }}
 
       - name: Install test dependencies
-        run: >-
-          python -m pip install
-          -r requirements-test.txt
-          pytest-cov==7.0.0
+        run: |
+          python -m pip install -r "${{ matrix.requirements }}"
+          python -m pip check
+          python -c "from importlib.metadata import version; assert version('homeassistant') == '${{ matrix.core }}'"
 
       - name: Run tests
         run: >-
@@ -43,3 +53,13 @@ jobs:
 
       - name: Enforce greater-than-95-percent coverage per module
         run: python scripts/check_coverage.py coverage.json
+
+  # Both release branches require this exact check name.
+  tests:
+    name: Home Assistant tests and coverage
+    needs: matrix
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every Home Assistant version to pass
+        run: test "${{ needs.matrix.result }}" = success

@@ -37,8 +37,8 @@ Entiteterna skapas när **Vind** är aktiverat. Samma valda vindstation måste v
 | Svenskt namn | Nyckel | Enhet | Standard | Innehåll |
 |---|---|---:|---|---|
 | Aktuell vindhastighet | `wind_speed_now` | m/s | På | Senaste giltiga vindhastighet |
-| Vindriktning | `wind_direction` | text | På | Svensk 16-sektorsriktning för senaste gradvärdet |
-| Vindriktning i grader | `wind_direction_degrees` | ° | På | Senaste meteorologiska vindriktning |
+| Vindriktning | `wind_direction` | text | På | Svenskt väderstreck eller `calm_or_variable` vid vindstilla eller växlande vind |
+| Vindriktning i grader | `wind_direction_degrees` | ° | På | 360° för norr. Saknar gradtal när SMHI anger 0° |
 | Vindby | `wind_gust` | m/s | På | Senaste giltiga vindby |
 | Medelvind i dag | `wind_today_mean` | m/s | På | Timviktad vindhastighet till senast avslutad timme |
 | Vindens tioårsmedel | `wind_10_year_mean` | m/s | På | Tioårsmedel av jämförbart dagsintervall, minst sju år |
@@ -47,7 +47,7 @@ Entiteterna skapas när **Vind** är aktiverat. Samma valda vindstation måste v
 | Vindhastighet samma timme, jämförelse N år | `wind_same_hour_N_year` | m/s | På för N=1, annars av | Exakt motsvarande timme N år tillbaka |
 | Medelvind i dag, jämförelse N år | `wind_today_mean_N_year` | m/s | På för N=1, annars av | Samma dagsintervall N år tillbaka |
 
-Historiska vindjämförelser använder i aktuell kod vindhastighet. Den cirkulära medelfunktionen för riktning är implementerad och referenstestad separat men ännu inte kopplad till historiska vindriktningsentities.
+Vindhastighet, riktning och vindby har egna mättider. Ett avbrott för en av dem påverkar bara värden som kräver den mätningen. Historiska vindjämförelser avser vindhastighet. Home Assistant beräknar cirkulära medelvärden för nya serier av vindriktning i grader.
 
 ## Klimatperspektiv från PTHBV
 
@@ -66,40 +66,50 @@ PTHBV är griddata och ska inte tolkas som den valda MetObs-stationens mätvärd
 | Svenskt namn | Domän/nyckel | Standard | Innehåll |
 |---|---|---|---|
 | Senaste SMHI-observation | `sensor` / `smhi_last_observation` | Av | Timestamp för den senaste giltiga observationen bland aktiverade MetObs-källor |
-| Senaste uppdatering av historiska data | `sensor` / `smhi_last_historical_update` | Av | När coordinatorn senast slutförde historikladdning |
-| SMHI-data är aktuella | `binary_sensor` / `smhi_data_fresh` | Av | På när samtliga aktiverade aktuella MetObs-källor är tillgängliga och högst två timmar gamla |
+| Senaste uppdatering av historiska data | `sensor` / `smhi_last_historical_update` | Av | Senaste hämtningstid bland de underlag som ingår i den senaste kompletta, godkända historiken |
+| SMHI-data är aktuella | `binary_sensor` / `smhi_data_fresh` | Av | På efter avslutad uppdatering när alla efterfrågade källor är tillgängliga och ingen är markerad som gammal |
 
 `smhi_last_observation` fungerar även för en vind-only-entry och väljer den senaste giltiga observationstiden utan att exponera någon full serie.
 
 ## Attribut
 
-Huvudentiteter kan ha följande små provenance-attribut när uppgiften är relevant:
+Attributen visar vilket underlag som ingår i värdet.
 
 | Attribut | Betydelse |
 |---|---|
 | `source_product` | `MetObs`, `PTHBV` eller `MetObs and PTHBV` |
 | `station_id` | Vald MetObs-station; saknas för ren PTHBV |
 | `station_name` / `station_distance_km` | Vald station och avrundat avstånd vid senaste uttryckliga stationsval |
-| `observation_time` | Observation eller jämförelsens tidsreferens |
+| `observation_time` | Mättid eller sista timmen i beräkningen. För enskilda jämförelseår gäller tiden det historiska året |
+| `comparison_time` | Motsvarande timme som jämförelsen utgår från, med svensk tidszon |
 | `comparison_period` | Vald historisk period när entityn är en jämförelse |
-| `sample_count` | Antal timslotar eller år som användes |
+| `sample_count` | Antal timmar med giltiga värden för ett dagsmedel, eller antal giltiga år för en flerårsberäkning |
+| `expected_hours` | Antal avslutade timmar som dagens medel kan omfatta |
+| `sample_years` | Exakta år som ingår i stationens flerårsjämförelse, inklusive eventuella enskilda extra år |
+| `current_sample_count` / `current_observation_time` | Antal timmar i dagens medel och senaste ingående observation för avvikelser och percentiler |
 | `data_quality` / `quality_flag` | Normaliserad status samt aktuell MetObs-flagga när den finns |
-| `last_source_update` | Senaste observation eller historikladdning som ligger bakom värdet |
+| `last_source_update` | Observationstid eller ursprunglig hämtningstid för det historiska underlaget |
 | `attribution` | “Weather observations and climate context from SMHI” |
 
-Alla dynamiska jämförelseentities har inte egna attribut i aktuell kod. Full historik, koordinater, råa serier och källsvar exponeras inte som state attributes.
+Ett exempel är en avvikelse med `sample_count=10` och `current_sample_count=21`. Det betyder att tio historiska årsmedel för samma del av dygnet jämförs med 21 timmar i dag. `last_source_update` gäller arkivets hämtning. `current_observation_time` gäller den senaste ingående observationen i dag. Råserier och koordinater finns inte i attributen.
 
-## Availability och partial failure
+## Datakvalitet
 
-- Coordinatorfel gör coordinator-baserade entities unavailable enligt Home Assistants standardbeteende.
-- Om en enskild beräkning ger `None` blir bara den entityn unavailable.
-- Om en aktuell MetObs-delkälla fallerar men en annan fungerar kan coordinatorn fortsätta med delresultat.
-- PTHBV-fel ska inte göra fungerande MetObs-värden unavailable; fullständigt partial-failure-beteende behöver fortfarande coordinator-/entitytest och liveprov.
-- Ett stale observationsvärde kan fortfarande visas, medan den diagnostiska färskhetsentityn blir av. Observationstid och intern source status används för felsökning.
+- Saknas underlag för en viss beräkning visas den som `unavailable`. Ett fel i PTHBV blockerar inte fungerande stationsvärden.
+- En observation äldre än två timmar får `data_quality=stale`. Detsamma gäller jämförelser som använder en gammal källa eller en äldre reservkopia. Ett tillgängligt historiskt medel kan vara aktuellt även om dagens observation saknas.
+- Färskhetsindikatorn omfattar alla efterfrågade källor inklusive arkiv och klimat. Den är av under den första inläsningen.
 
-## Repairs
+## Statistik och tidigare installationer
 
-Valda stationer kontrolleras högst en gång per dygn mot stöd för `latest-day` och `corrected-archive`. Om en station inte längre är kompatibel skapas en Repair. Integrationen byter inte station automatiskt; användaren öppnar **Konfigurera om**, granskar alternativen och bekräftar en ny station.
+Båda temperaturavvikelserna har enhetsklassen `temperature_delta`. En positiv skillnad på 2 °C motsvarar 3,6 °F. Äldre felaktiga värden i °F ligger kvar i historiken. Kontrollera eventuella gränsvärden som tidigare justerats för den felaktiga omräkningen.
+
+Nya historiska referenser, till exempel klimatnormaler och tidigare års observationer, får vanlig tillståndshistorik. Redan registrerade referenser med långtidsstatistik behåller sin mätklass. Aktuella mätningar och jämförelser som använder dagens observationer har fortsatt stöd för långtidsstatistik.
+
+Vindriktningen i grader använder `wind_direction` och `measurement_angle`. Om det redan finns aritmetiska medelvärden skyddar Home Assistant den serien och pausar nya långtidsmedel. Se [felsökning](troubleshooting.md). Sensorernas identiteter och befintliga data bevaras.
+
+## Reparationer
+
+Valda stationer kontrolleras vid start och därefter högst en gång per dygn mot stöd för `latest-day` och `corrected-archive`. Ett tillfälligt nätfel ändrar inte bedömningen. Om stationen är inkompatibel visas ett reparationsärende för platsen. Välj **Konfigurera om** för att granska och bekräfta ett nytt stationsval. Varningen försvinner när stationen godkänns igen, byts ut, datatypen stängs av eller platsen tas bort.
 
 ## Exempel på användning
 

@@ -4,26 +4,21 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64decode
 import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import zipfile
 
-from build_release import DOMAIN, ZIP_TIME, build_release
+if __package__:
+    from .build_release import DOMAIN, RUNTIME_FILES, ZIP_TIME, build_release
+else:
+    from build_release import DOMAIN, RUNTIME_FILES, ZIP_TIME, build_release
 
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_ARCHIVE = f"{DOMAIN}.zip"
 TEST_VERSION = "0.0.0-local-verification"
-FORBIDDEN_PARTS = {
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    "__pycache__",
-    "fixtures",
-    "tests",
-}
-FORBIDDEN_FILES = {".DS_Store", "AGENTS.md", "CLAUDE.md", "quality_scale.yaml"}
 
 
 def _load_json(path: Path) -> dict[str, object]:
@@ -79,6 +74,7 @@ def verify_configuration() -> None:
         "custom_components/smhi_weather_context",
         "--output smhi_weather_context.zip",
         "--version ${nextRelease.version}",
+        "--artifact-version ${nextRelease.version}",
         "smhi_weather_context.zip.sha256",
         "smhi_weather_context.zip.spdx.json",
     }
@@ -97,7 +93,7 @@ def verify_configuration() -> None:
     if 'require("./release.config.cjs")' not in wrapper:
         raise ValueError("release.config.js must delegate to release.config.cjs")
 
-    print("Shared release configuration is internally consistent and non-publishing")
+    print("Static release configuration checks passed")
 
 
 def _verify_artifact(output: Path, version: str) -> tuple[str, list[str]]:
@@ -110,24 +106,23 @@ def _verify_artifact(output: Path, version: str) -> tuple[str, list[str]]:
     with zipfile.ZipFile(output) as archive:
         infos = archive.infolist()
         names = [info.filename for info in infos]
-        if names != sorted(names):
-            raise ValueError("archive entries are not sorted")
-        if "manifest.json" not in names or "__init__.py" not in names:
-            raise ValueError("archive is missing required flat component files")
-        if any(name.startswith(f"{DOMAIN}/") for name in names):
-            raise ValueError("archive contains a component-directory prefix")
+        if names != sorted(RUNTIME_FILES):
+            raise ValueError(
+                "archive must contain exactly the approved runtime files in order"
+            )
+        checksums = {}
         for info in infos:
-            path = Path(info.filename)
-            if any(part in FORBIDDEN_PARTS for part in path.parts):
-                raise ValueError(f"archive contains forbidden path: {info.filename}")
-            if path.name in FORBIDDEN_FILES:
-                raise ValueError(f"archive contains forbidden file: {info.filename}")
+            content = archive.read(info)
+            checksums[info.filename] = {
+                "SHA256": hashlib.sha256(content).hexdigest(),
+                "SHA1": hashlib.sha1(content).hexdigest(),
+            }
             if info.date_time != ZIP_TIME:
                 raise ValueError(
                     f"archive timestamp is not normalized: {info.filename}"
                 )
             if info.filename.endswith(".py"):
-                compile(archive.read(info.filename), info.filename, "exec")
+                compile(content, info.filename, "exec")
 
         manifest = json.loads(archive.read("manifest.json"))
         if manifest.get("domain") != DOMAIN:
@@ -141,6 +136,30 @@ def _verify_artifact(output: Path, version: str) -> tuple[str, list[str]]:
         raise ValueError("SBOM is not SPDX 2.3")
     if len(sbom.get("files", [])) != len(names):
         raise ValueError("SBOM file inventory does not match the archive")
+    file_hashes = sorted(values["SHA1"] for values in checksums.values())
+    for item in sbom["files"]:
+        actual = {
+            value["algorithm"]: value["checksumValue"] for value in item["checksums"]
+        }
+        if len(item["checksums"]) != 2 or actual != checksums.pop(
+            item["fileName"], None
+        ):
+            raise ValueError("SBOM file name or checksums do not match the archive")
+    packages = sbom.get("packages", [])
+    if (
+        len(packages) != 1
+        or packages[0].get("name") != DOMAIN
+        or packages[0].get("versionInfo") != version
+    ):
+        raise ValueError("SBOM package does not match the integration and version")
+    expected_code = hashlib.sha1("".join(file_hashes).encode()).hexdigest()
+    if (
+        packages[0]
+        .get("packageVerificationCode", {})
+        .get("packageVerificationCodeValue")
+        != expected_code
+    ):
+        raise ValueError("SBOM package verification code does not match the archive")
     return digest, names
 
 
@@ -165,7 +184,10 @@ def verify_component(component: Path) -> None:
         build_release(component, second, TEST_VERSION)
         first_digest, names = _verify_artifact(first, TEST_VERSION)
         second_digest, _ = _verify_artifact(second, TEST_VERSION)
-        if first_digest != second_digest or first.read_bytes() != second.read_bytes():
+        if first_digest != second_digest or any(
+            path.read_bytes() != (second.parent / path.name).read_bytes()
+            for path in first.parent.iterdir()
+        ):
             raise ValueError("two clean release builds are not byte-identical")
 
     if manifest_path.read_bytes() != manifest_before:
@@ -183,14 +205,21 @@ def run_self_test() -> None:
     ) as directory:
         root = Path(directory)
         component = root / "custom_components" / DOMAIN
-        translations = component / "translations"
-        translations.mkdir(parents=True)
-        (component / "__init__.py").write_text(
-            '"""Synthetic release-verifier fixture."""\n', encoding="utf-8"
-        )
-        (component / "sensor.py").write_text(
-            '"""Synthetic sensor fixture."""\n', encoding="utf-8"
-        )
+        for name in RUNTIME_FILES:
+            path = component / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.suffix == ".py":
+                path.write_text('"""Synthetic fixture."""\n', encoding="utf-8")
+            elif path.suffix == ".png":
+                # Standalone one-pixel fixture. Hassfest checks the real brand assets.
+                path.write_bytes(
+                    b64decode(
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+                        "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+                    )
+                )
+            elif path.suffix == ".json":
+                path.write_text("{}\n", encoding="utf-8")
         (component / "manifest.json").write_text(
             json.dumps(
                 {
@@ -204,8 +233,6 @@ def run_self_test() -> None:
             + "\n",
             encoding="utf-8",
         )
-        (component / "strings.json").write_text("{}\n", encoding="utf-8")
-        (translations / "en.json").write_text("{}\n", encoding="utf-8")
         verify_component(component)
     print("Disposable builder self-test passed")
 
@@ -215,10 +242,19 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--config-only", action="store_true")
     mode.add_argument("--self-test", action="store_true")
+    mode.add_argument(
+        "--artifact-version", help="Verify an existing release ZIP and its sidecars"
+    )
     args = parser.parse_args()
 
     verify_configuration()
     if args.config_only:
+        return 0
+    if args.artifact_version:
+        digest, files = _verify_artifact(Path(EXPECTED_ARCHIVE), args.artifact_version)
+        print(
+            f"Verified {len(files)} release files and both sidecars, SHA-256 {digest}"
+        )
         return 0
     if args.self_test:
         run_self_test()

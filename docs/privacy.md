@@ -2,7 +2,9 @@
 
 ## Sammanfattning
 
-Integrationen behandlar en användarvald geografisk position. Den har ingen telemetri, analytics, användarinloggning eller dataöverföring till Nicxe/GitHub. Exakta koordinater skickas endast till SMHI när PTHBV används och lagras lokalt av Home Assistant för config entry och cacheidentitet.
+Home Assistant lagrar den valda positionen lokalt. Integrationen skickar exakta koordinater till SMHI när PTHBV används. Väderhämtningen kräver ingen inloggning och skickar inga uppgifter till utvecklaren eller GitHub. Integrationen har ingen telemetri.
+
+[Marketplace](https://www.home-assistant.io/integrations/marketplace/#connecting-github) och HACS hanterar installation och uppdateringar separat. När du lägger till en egen länk kan Home Assistant be dig att ansluta GitHub.
 
 ## Vilka uppgifter behandlas?
 
@@ -98,13 +100,13 @@ Normal loggning ska inte innehålla:
 - tokens eller andra hemligheter;
 - oredigerad upstream-response body.
 
-Historikvarningen loggar endast källkategori och exceptionklass, en gång vid bortfall och en gång vid återhämtning. Slutlig livegranskning visade inga koordinater, fulla URL:er eller råa provider-svar.
+Vid ett historikfel loggar koordinatorn källkategori och feltyp samt HTTP-status när den finns. Den varnar vid bortfall och loggar när källan fungerar igen. Kontrollera loggarna före delning.
 
 ## Secrets och beroenden
 
 SMHI-endpoints kräver ingen API-nyckel. Repositoryt ska därför inte innehålla credentials. Releasebyggaren söker efter vanliga token-, private-key- och secretmönster innan artifact skapas.
 
-Runtime har inga externa Python-krav utöver Home Assistants miljö. Node/npm används bara för releaseverktyg. Lokal dependency audit rapporterade noll sårbarheter och releaseverifieraren passerade sin secret scan; framtida CI-körning återstår tills repositoryt får publiceras.
+Integrationen använder Python-paketen i Home Assistants miljö. Node.js och npm behövs för versionshantering och byggkontroller. Se [testguiden](testing.md) för beroendegranskning och kontroll av ZIP-filen.
 
 ## Hotmodell i korthet
 
@@ -119,4 +121,4 @@ Runtime har inga externa Python-krav utöver Home Assistants miljö. Node/npm an
 
 ## Rapportera säkerhetsproblem
 
-Repositoryt är ännu inte publicerat. Rapportera säkerhetsproblem privat till maintainer. Inkludera inte koordinater, Home Assistant-URL, oredigerad diagnostics, cachefiler eller credentials i en publik kanal.
+Rapportera säkerhetsproblem privat enligt [SECURITY.md](../SECURITY.md). Inkludera inte koordinater, Home Assistant-URL, oredigerad diagnostics, cachefiler eller credentials i en publik kanal.

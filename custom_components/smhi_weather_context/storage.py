@@ -65,15 +65,21 @@ class SourceCache:
             if path.is_symlink():
                 return None
             raw = json.loads(path.read_text(encoding="utf-8"))
-            if raw.get("version") != CACHE_VERSION:
+            if (
+                not isinstance(raw, dict)
+                or type(raw.get("version")) is not int
+                or raw["version"] != CACHE_VERSION
+            ):
                 return None
             stored_at = datetime.fromisoformat(raw["stored_at"])
             if stored_at.tzinfo is None:
                 stored_at = stored_at.replace(tzinfo=UTC)
             if max_age is not None and datetime.now(UTC) - stored_at > max_age:
                 return None
-            payload = str(raw["payload"])
-            metadata = dict(raw.get("metadata", {}))
+            payload = raw["payload"]
+            metadata = raw.get("metadata", {})
+            if not isinstance(payload, str) or not isinstance(metadata, dict):
+                return None
             if raw.get("sha256") != self._checksum(payload, metadata):
                 return None
             return CacheRecord(
@@ -86,11 +92,17 @@ class SourceCache:
 
     async def async_set(
         self, key: str, payload: str, metadata: dict[str, Any] | None = None
-    ) -> None:
-        """Atomically write a cache record."""
-        await self._hass.async_add_executor_job(self._set, key, payload, metadata or {})
+    ) -> datetime:
+        """Publish the same retrieval time to callers and the on-disk record."""
+        stored_at = datetime.now(UTC)
+        await self._hass.async_add_executor_job(
+            self._set, key, payload, metadata or {}, stored_at
+        )
+        return stored_at
 
-    def _set(self, key: str, payload: str, metadata: dict[str, Any]) -> None:
+    def _set(
+        self, key: str, payload: str, metadata: dict[str, Any], stored_at: datetime
+    ) -> None:
         self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self._path(key)
         if path.is_symlink() or self._root.is_symlink():
@@ -102,7 +114,7 @@ class SourceCache:
             json.dumps(
                 {
                     "version": CACHE_VERSION,
-                    "stored_at": datetime.now(UTC).isoformat(),
+                    "stored_at": stored_at.isoformat(),
                     "payload": payload,
                     "sha256": self._checksum(payload, metadata),
                     "metadata": metadata,

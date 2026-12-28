@@ -1,8 +1,7 @@
 # SMHI Weather Context
 
-![SMHI Weather Context icon](custom_components/smhi_weather_context/icon.png)
+![SMHI Weather Context icon](custom_components/smhi_weather_context/brand/icon.png)
 
-[![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://www.hacs.xyz/docs/faq/custom_repositories/)
 [![Validation](https://github.com/Nicxe/smhi_weather_context/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/Nicxe/smhi_weather_context/actions/workflows/validate.yml)
 [![Tests](https://github.com/Nicxe/smhi_weather_context/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Nicxe/smhi_weather_context/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -42,41 +41,39 @@ This integration provides sensors, not forecasts, weather warnings, maps, or a c
 
 ## Requirements
 
-- Home Assistant **2026.9.0 or newer**. This is the tested baseline; older versions are not supported.
+- Home Assistant **2026.9.0 or newer**.
 - A location in Sweden with suitable SMHI station coverage. Climate features also require PTHBV coverage.
-- Internet access to SMHI's open-data services. No API key, account, or subscription is required.
-- [HACS](https://www.hacs.xyz/docs/use/) installed and configured for the recommended installation method.
+- Internet access to SMHI's open-data services. SMHI requires no account, API key, or subscription.
 
 ## Installation
 
-### HACS: add this custom repository first
+Install the integration once, then add each location separately during [Setup](#setup).
 
-**This integration is not included in the HACS default repositories.** Searching HACS alone will not find it: you must add the repository first.
+<!-- ha-marketplace:exclude-start -->
+[Open SMHI Weather Context in Marketplace or HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=Nicxe&repository=smhi_weather_context&category=integration) or follow the steps for your Home Assistant version. Choose **Integration** if asked for a type. No dashboard resource is needed.
 
-> HACS downloads the packaged `smhi_weather_context.zip` from a published GitHub release. Until the first release is published, use the manual installation below. A source-code commit or a draft release is not an installable HACS release.
+### Marketplace on Home Assistant 2026.11 and newer
 
-1. Open **HACS** in Home Assistant.
-2. Select the **three-dot menu** in the top-right corner, then **Custom repositories**.
-3. Enter `https://github.com/Nicxe/smhi_weather_context` as the repository URL.
-4. Select **Integration** as the type and click **Add**.
-5. Search for **SMHI Weather Context**, open its page, and select **Download**. Confirm the version when prompted.
-6. **Restart Home Assistant.** Downloading through HACS alone does not load the integration.
-7. Continue with [Setup](#setup) to add your location.
+1. As an administrator, open **Settings → Marketplace → Add from link**.
+2. Enter `https://github.com/Nicxe/smhi_weather_context` and select **Add**. Follow the prompts to connect GitHub for custom repositories.
+3. Open **SMHI Weather Context** and select **Install**. Use the stable release. Restart Home Assistant if prompted.
+4. Continue with [Setup](#setup). If the setup form opens automatically, start at step 3.
 
-You can also open the repository in HACS using this shortcut:
+If you upgraded Home Assistant from a version that used HACS, [Marketplace migrates installed repositories automatically](https://www.home-assistant.io/integrations/marketplace/#coming-from-hacs). Keep your existing locations and follow [Updating and removing](#updating-and-removing).
 
-[![Open this repository in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Nicxe&repository=smhi_weather_context&category=integration)
+### HACS on Home Assistant 2026.9 and 2026.10
 
-These steps follow the [official HACS custom repository instructions](https://www.hacs.xyz/docs/faq/custom_repositories/).
-
-**No dashboard resource is needed.** Add the repository to HACS as an **Integration**, not as a Dashboard repository. Do not add a JavaScript resource under **Settings → Dashboards → Resources**.
+1. With [HACS](https://www.hacs.xyz/docs/faq/custom_repositories/) installed and configured, open HACS and then the three-dot menu and select **Custom repositories**.
+2. Enter `https://github.com/Nicxe/smhi_weather_context`, select **Integration** and choose **Add**.
+3. Open **SMHI Weather Context**, select **Download** and confirm the stable version.
+4. Restart Home Assistant and continue with [Setup](#setup).
 
 ### Manual installation
 
-1. Download the source archive from **Code → Download ZIP** on the [main branch](https://github.com/Nicxe/smhi_weather_context/tree/main).
-2. Extract it and locate `custom_components/smhi_weather_context` inside the downloaded source.
-3. Copy that entire `smhi_weather_context` folder into your Home Assistant configuration directory's `custom_components` folder. Create `custom_components` if needed. Back up an existing installation before replacing it.
-4. Check the resulting layout:
+1. Open the [latest stable release](https://github.com/Nicxe/smhi_weather_context/releases/latest). Under **Assets**, download **SMHI Weather Context** (`smhi_weather_context.zip`). Skip GitHub's automatic **Source code** archives.
+2. Compare the ZIP's SHA-256 checksum with **SHA-256 checksum** (`smhi_weather_context.zip.sha256`) from the same release. Stop if they differ.
+3. In your Home Assistant configuration directory, create `custom_components/smhi_weather_context/`. For an existing installation, see [Updating and removing](#updating-and-removing) first.
+4. Extract the ZIP directly into that directory. The archive is flat, so `manifest.json` must be at the level shown below.
 
    ```text
    config/
@@ -89,19 +86,16 @@ These steps follow the [official HACS custom repository instructions](https://ww
    ```
 
 5. Restart Home Assistant and continue with [Setup](#setup).
-
-If you download the packaged `smhi_weather_context.zip` from [Releases](https://github.com/Nicxe/smhi_weather_context/releases) instead, extract its contents **directly into** `config/custom_components/smhi_weather_context/`. The release ZIP is flat: it does not contain a parent component folder. Do not confuse it with GitHub's automatically generated source-code ZIP.
+<!-- ha-marketplace:exclude-end -->
 
 ## Setup
-
-After installation and restart:
 
 1. Go to **Settings → Devices & services → Add integration**.
 2. Search for **SMHI Weather Context** (or **SMHI Väderperspektiv** when using Swedish).
 3. Use your Home Assistant home position, or enter a name and coordinates for another Swedish location.
 4. Choose temperature, wind, climate context, and optional precipitation features.
 5. Select which previous years to compare with.
-6. Choose compatible temperature and wind stations. They may be different stations; review the displayed distance and available history.
+6. Choose compatible temperature and wind stations. Review the distance and available history for each station.
 7. Review the summary and finish setup.
 
 [![Add SMHI Weather Context to Home Assistant](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start?domain=smhi_weather_context)
@@ -112,7 +106,7 @@ The first historical and climate downloads can take longer than current observat
 
 Use **Configure** on the integration entry to change enabled features and comparison years. Use the entry's **Reconfigure** action to change its location or station selections. Enabling a feature without a compatible selected station may require reconfiguration first.
 
-Stations are never changed automatically. If a station becomes incompatible, follow the repair notice and choose another station.
+Choose at least one feature and one comparison year. If you extend the history to 20 or 30 years and a station lacks coverage, keep a shorter period or use **Reconfigure** to review and confirm another station. Changes take effect only after you confirm them. A station repair clears when the station works again, you replace it, disable the affected product, or remove that location.
 
 ## Entities and dashboards
 
@@ -121,6 +115,18 @@ Entities depend on enabled features. Common current readings and one-year compar
 To enable an optional entity, open **Settings → Devices & services → Entities**, filter by this integration, select the entity, and enable it in its settings. Add enabled sensors to standard Home Assistant dashboard cards; no extra frontend download is required.
 
 Missing or insufficient data is shown as **Unavailable**, never as zero or a substituted nearby hour. The [entity reference](docs/entities.md) lists sensors and attributes (currently in Swedish).
+
+On the first update after midnight in Sweden, the climate normal switches to the new date. Today's averages, their historical comparisons and the climate anomaly wait until the first hour has finished. During that first hour, the same-hour comparison still refers to 23:00 on the previous day.
+
+### Statistics and upgrades
+
+Temperature deviations use temperature differences. A rise of 2 °C corresponds to 3.6 °F. Earlier versions could show 35.6 °F. Existing readings are preserved, so check thresholds that compensated for this error.
+
+For [SMHI wind observations](https://www.smhi.se/kunskapsbanken/meteorologi/vind/hur-mats-vind), 360° means north. A report of 0° means calm or variable wind. In that case the direction state is `calm_or_variable` and the degree sensor becomes unavailable. Ordinary compass states keep their Swedish abbreviations.
+
+New wind direction statistics use circular means. If the degree sensor already has arithmetic statistics, Home Assistant keeps those records and pauses new long-term averages for that sensor. Current values and ordinary state history continue. Review **Developer tools → Statistics** before making any change. Back up your history first. The integration never deletes statistics.
+
+Existing historical reference sensors retain their statistics. New references such as previous years, climate normals and extremes use regular state history. Measurements and comparisons that include today's readings still support long-term statistics.
 
 ## Understanding the data
 
@@ -132,7 +138,11 @@ Missing or insufficient data is shown as **Unavailable**, never as zero or a sub
 
 A PTHBV grid point is **not** a weather station. The climate anomaly compares the station's average so far today with a gridded full-day climate normal; it is contextual information, not a like-for-like station record.
 
-Current observations are checked every 30 minutes and considered stale after two hours. Valid historical archives and climate data are normally cached for 28 days; historical calculations are refreshed when the local date changes. Previously validated cached data may remain usable during a temporary historical-service outage.
+Current observations are checked every 30 minutes and considered stale after two hours. Station history, climate normals and long-term precipitation records update independently. Climate normals use 1991–2020, so a delayed annual record does not hold up the new day's normal. Ten-year precipitation comparisons and record highs need the complete series through last year.
+
+Station percentiles and temperature extremes use the previous ten years plus a single additional sample for each selected 20- or 30-year comparison. The ten-year mean always uses the previous ten years. Check `sample_years` for the years actually available. For deviations and percentiles, `current_sample_count` and `current_observation_time` describe today's input. The optional freshness indicator covers all requested sources, including history and climate.
+
+Historical data is normally cached for 28 days. If a download fails, a validated older copy for the requested period can still supply values. Check `data_quality` for `stale` and `last_source_update` for the original retrieval time. When you enable precipitation, a validated temperature normal for the same location can remain visible with a stale flag while the combined data loads or if that download fails. The integration retries only the affected historical source, with progressively longer intervals during an outage.
 
 Quality safeguards include:
 
@@ -148,8 +158,8 @@ Method details are in [Data sources](docs/data-sources.md) and [Calculations](do
 
 | Symptom | What to check |
 | --- | --- |
-| Not found in HACS | Add the custom repository using the URL and **Integration** type above. |
-| HACS has no version to download | Check for a non-draft release containing `smhi_weather_context.zip`. Otherwise use manual installation. |
+| Missing from search | Add the repository by link in Marketplace (2026.11+) or as a custom repository in HACS (2026.9 and 2026.10). |
+| No version available | Check the Core version, the GitHub connection and the [stable release assets](https://github.com/Nicxe/smhi_weather_context/releases/latest). |
 | Missing from Add integration | Restart Home Assistant and verify the folder contains `manifest.json` at the correct level. Refresh the browser and search again. |
 | Historical or climate sensors unavailable | Allow the initial download to finish. Check station coverage, sample-count attributes, and SMHI service availability. |
 | Only some sensors appear | Check enabled features and disabled entities. |
@@ -160,15 +170,21 @@ See [Troubleshooting notes](docs/troubleshooting.md) for more detail (currently 
 
 ## Privacy
 
-There is no telemetry, analytics, or login. Weather requests use HTTPS to `opendata-download-metobs.smhi.se` and `opendata-download-metanalys.smhi.se`.
+The integration collects no telemetry and requires no login to SMHI. Weather requests use HTTPS to `opendata-download-metobs.smhi.se` and `opendata-download-metanalys.smhi.se`.
 
 Your configured coordinates are stored locally in Home Assistant. Climate requests send the precise coordinates to SMHI to select a grid point. Downloaded diagnostics remove location names and coordinates. Never post exact coordinates, complete location-bearing request URLs, credentials, or raw cache files in public issues. See [Privacy and security](docs/privacy.md).
 
 ## Updating and removing
 
-For a HACS installation, download updates through HACS and restart Home Assistant. For a manual installation, back up and replace the component folder with the new version, then restart. Keep your integration entries to preserve their configuration.
+Back up Home Assistant before updating. Keep your existing integration entries to preserve locations, entity IDs and automation references. Use the method that currently manages your installation.
 
-To uninstall, first remove all SMHI Weather Context entries under **Settings → Devices & services**. This lets the integration clean up its own cached data. Then remove the downloaded integration through HACS, or remove only its `custom_components/smhi_weather_context` folder for a manual installation, and restart Home Assistant. Do not edit Home Assistant's `.storage` files manually.
+- In **Marketplace**, install the update offered by Home Assistant and restart when prompted.
+- In **HACS**, download the update and restart Home Assistant.
+- For a **manual installation**, verify the new release ZIP and extract it into an empty folder. Move the old component folder outside `custom_components`, put the new folder in its place as `custom_components/smhi_weather_context/` and restart Home Assistant.
+
+Check that each location loads and your existing sensors update. If an upgrade fails, save the redacted error details and restore the backup.
+
+To uninstall, first remove all SMHI Weather Context entries under **Settings → Devices & services**. This lets the integration clean up its own cached data. Then uninstall the integration through Marketplace or HACS. For a manual installation, remove only `custom_components/smhi_weather_context/`. Restart Home Assistant. Do not edit Home Assistant's `.storage` files manually.
 
 ## Development and support
 

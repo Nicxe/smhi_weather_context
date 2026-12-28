@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import csv
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 import math
+import re
 from typing import Any
 
 from .api import SmhiApiClient, SmhiApiResponseError, build_url
-from .const import METOBS_BASE_URL
+from .calculations import LOCAL_TZ
+from .const import METOBS_BASE_URL, PARAM_WIND_DIRECTION
 from .models import Location, Observation, Station
+
+# fromisoformat also accepts week dates, offsets and 24:00 on the next day.
+_ARCHIVE_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):\d{2}:\d{2}")
 
 
 def _from_millis(value: float) -> datetime:
@@ -92,12 +97,23 @@ class MetObsClient:
 
     async def async_validate_station(self, parameter: int, station_id: int) -> bool:
         """Confirm current and corrected periods for a selected station."""
-        data = await self._client.async_get_json(
-            f"{METOBS_BASE_URL}/parameter/{parameter}/station/{station_id}.json"
-        )
-        periods = {
-            item.get("key") for item in data.get("period", []) if isinstance(item, dict)
-        }
+        try:
+            data = await self._client.async_get_json(
+                f"{METOBS_BASE_URL}/parameter/{parameter}/station/{station_id}.json"
+            )
+        except SmhiApiResponseError as err:
+            if err.http_status in {404, 410}:
+                return False
+            raise
+        raw_periods = data.get("period")
+        if not isinstance(raw_periods, list) or not raw_periods:
+            raise SmhiApiResponseError("MetObs station periods are missing")
+        periods: set[str] = set()
+        for item in raw_periods:
+            key = item.get("key") if isinstance(item, dict) else None
+            if not isinstance(key, str) or not key.strip():
+                raise SmhiApiResponseError("Invalid MetObs station period")
+            periods.add(key)
         return {"latest-day", "corrected-archive"}.issubset(periods)
 
     async def async_latest_day(
@@ -118,6 +134,8 @@ class MetObsClient:
             try:
                 quality = str(raw.get("quality", "")).upper()
                 value = float(raw["value"])
+                if parameter == PARAM_WIND_DIRECTION and not 0 <= value <= 360:
+                    continue
                 if quality in {"G", "Y"} and math.isfinite(value):
                     observations.append(
                         Observation(
@@ -145,40 +163,69 @@ def parse_archive_for_dates(
     day: int,
     years: set[int],
 ) -> list[Observation]:
-    """Extract only relevant calendar dates from a MetObs archive CSV."""
-    lines = text.splitlines()
-    header_index = next(
-        (
-            index
-            for index, line in enumerate(lines)
-            if line.startswith(("Datum;Tid (UTC)", "Datum;Tid"))
-        ),
-        None,
-    )
-    if header_index is None:
-        raise SmhiApiResponseError("MetObs archive data header is missing")
-    reader = csv.reader(StringIO("\n".join(lines[header_index + 1 :])), delimiter=";")
-    observations: list[Observation] = []
-    for row in reader:
-        if len(row) < 4:
-            continue
-        try:
-            date_value = datetime.strptime(row[0], "%Y-%m-%d").replace(tzinfo=UTC)
+    """Validate the archive and extract observations for the requested Swedish days."""
+    lines = StringIO(text, newline="")
+    for line in lines:
+        if line.startswith("Datum;"):
+            fields = line.rstrip().split(";", 4)
             if (
-                date_value.year not in years
-                or date_value.month != month
-                or date_value.day != day
+                len(fields) < 4
+                or fields[1] not in {"Tid (UTC)", "Tid"}
+                or not fields[2].strip()
+                or fields[3] != "Kvalitet"
             ):
+                raise SmhiApiResponseError("MetObs archive data header is invalid")
+            break
+    else:
+        raise SmhiApiResponseError("MetObs archive data header is missing")
+
+    # Each Swedish day spans two UTC dates. Only materialize observations for
+    # these windows, while still validating the rest of the archive for caching.
+    windows: dict[str, tuple[datetime, datetime]] = {}
+    for year in years:
+        try:
+            midnight = datetime(year, month, day, tzinfo=LOCAL_TZ)
+        except ValueError:
+            # February 29 has no counterpart in a non-leap year.
+            continue
+        start = midnight.astimezone(UTC)
+        end = (midnight + timedelta(days=1)).astimezone(UTC)
+        for utc_date in (start.date(), end.date()):
+            windows[utc_date.isoformat()] = (start, end)
+
+    observations: list[Observation] = []
+    total = valid = 0
+    try:
+        for row in csv.reader(lines, delimiter=";", strict=True):
+            if not row:
                 continue
-            timestamp = datetime.strptime(
-                f"{row[0]} {row[1]}", "%Y-%m-%d %H:%M:%S"
-            ).replace(tzinfo=UTC)
+            total += 1
+            if len(row) < 4:
+                continue
+            raw_time = f"{row[0]}T{row[1]}"
+            if not _ARCHIVE_TIMESTAMP.fullmatch(raw_time):
+                continue
+            try:
+                instant = datetime.fromisoformat(raw_time)
+                value = float(row[2])
+            except ValueError:
+                continue
             quality = row[3].strip().upper()
-            value = float(row[2])
-            if quality in {"G", "Y"} and math.isfinite(value):
+            if not math.isfinite(value) or len(quality) != 1:
+                continue
+            valid += 1
+            if row[0] not in windows or quality not in {"G", "Y"}:
+                continue
+            start, end = windows[row[0]]
+            timestamp = instant.replace(tzinfo=UTC)
+            if start <= timestamp < end:
                 observations.append(
                     Observation(time=timestamp, value=value, quality=quality)
                 )
-        except ValueError, IndexError:
-            continue
+    except csv.Error as err:
+        raise SmhiApiResponseError("MetObs archive CSV is malformed") from err
+    # Tolerate isolated bad rows, but never cache an empty or mostly corrupt
+    # response. Quality flags and gaps on a particular date do not imply damage.
+    if not valid or valid * 2 < total:
+        raise SmhiApiResponseError("MetObs archive has insufficient valid rows")
     return observations

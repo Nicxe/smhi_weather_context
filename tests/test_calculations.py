@@ -303,26 +303,35 @@ def test_percentile_extremes(target: float, expected: float) -> None:
 
 
 def test_circular_mean_crosses_north_instead_of_south() -> None:
-    """Equal observations at 350 and 10 degrees have a northward mean of zero."""
-    assert vector_mean_degrees([350.0, 10.0]) == pytest.approx(0.0, abs=1e-9)
+    """The northward mean must stay distinct from SMHI's directionless code."""
+    north = vector_mean_degrees([350.0, 10.0])
+    assert north == 360.0
+    assert compass_direction(north) == "N"
 
 
 def test_circular_mean_of_opposites_is_undefined() -> None:
-    """Equal vectors at 0 and 180 degrees cancel exactly."""
-    assert vector_mean_degrees([0.0, 180.0]) is None
+    """Equal vectors at 360 and 180 degrees cancel exactly."""
+    assert vector_mean_degrees([360.0, 180.0]) is None
 
 
 def test_circular_mean_is_permutation_and_rotation_safe() -> None:
-    """0 and 90 average to 45 regardless of order or full rotations."""
-    assert vector_mean_degrees([0.0, 90.0]) == 45.0
+    """360 and 90 average to 45 regardless of order or full rotations."""
+    assert vector_mean_degrees([360.0, 90.0]) == 45.0
     assert vector_mean_degrees([450.0, 360.0]) == 45.0
-    assert vector_mean_degrees([90.0, 0.0]) == 45.0
+    assert vector_mean_degrees([90.0, 360.0]) == 45.0
+
+
+def test_smhi_zero_is_calm_or_variable_without_a_bearing() -> None:
+    """Directionless observations must never add a northward vector."""
+    assert compass_direction(0.0) == "calm_or_variable"
+    assert vector_mean_degrees([0.0, 0.0]) is None
+    assert vector_mean_degrees([0.0, 90.0]) == 90.0
 
 
 @pytest.mark.parametrize(
     ("degrees", "expected"),
     [
-        pytest.param(0.0, "N", id="north"),
+        pytest.param(360.0, "N", id="north"),
         pytest.param(22.5, "NNO", id="north-northeast"),
         pytest.param(45.0, "NO", id="northeast"),
         pytest.param(67.5, "ONO", id="east-northeast"),

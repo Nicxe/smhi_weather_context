@@ -36,6 +36,7 @@ from .coordinator import SmhiWeatherContextCoordinator
 from .metobs import MetObsClient
 from .models import EntryOptions, Location
 from .pthbv import PthbvClient
+from .repairs import async_prune_station_issues
 from .storage import SourceCache
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -104,6 +105,7 @@ async def async_setup_entry(
 ) -> bool:
     """Set up SMHI Weather Context from a config entry."""
     options = options_from_entry(entry)
+    async_prune_station_issues(hass, entry.entry_id, options)
     api = SmhiApiClient(async_get_clientsession(hass))
     metobs = MetObsClient(api)
     pthbv = PthbvClient(api)
@@ -146,7 +148,8 @@ async def async_unload_entry(
 async def async_remove_entry(
     hass: HomeAssistant, entry: SmhiWeatherContextConfigEntry
 ) -> None:
-    """Remove only the deleted entry's private source cache."""
+    """Remove only the deleted entry's issues and private source cache."""
+    async_prune_station_issues(hass, entry.entry_id)
     cache = SourceCache(hass, entry.entry_id)
     await cache.async_remove()
 

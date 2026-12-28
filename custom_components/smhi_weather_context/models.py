@@ -54,7 +54,12 @@ class Observation:
 
 @dataclass(frozen=True, slots=True)
 class SourceStatus:
-    """Source status; refresh timestamps include validated reads from local cache."""
+    """Track source availability and the provenance of the current data.
+
+    last_update is the observation time or original download time for history.
+    last_attempt includes refreshes from cache. Only a successful network
+    request advances last_success. Periods cover inclusive calendar years.
+    """
 
     available: bool
     stale: bool = False
@@ -63,6 +68,9 @@ class SourceStatus:
     last_attempt: datetime | None = None
     last_success: datetime | None = None
     http_status: int | None = None
+    from_cache: bool = False
+    period_start: int | None = None
+    period_end: int | None = None
 
 
 @dataclass(slots=True)
