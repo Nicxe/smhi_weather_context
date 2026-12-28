@@ -42,7 +42,7 @@
           "comparison_years": "Historiska jämförelseår"
         },
         "data_description": {
-          "comparison_years": "Välj ett eller flera intervall från 1 till 30 år."
+          "comparison_years": "Välj minst ett jämförelseår. Percentiler samt högsta och lägsta temperatur bygger på medelvärden för samma datum fram till samma timme de senaste 10 åren. Valen 20 och 30 lägger till ett värde vardera om data finns."
         }
       },
       "stations": {
@@ -115,13 +115,18 @@
           "enable_wind": "Aktivera entiteter för aktuell och historisk vind.",
           "enable_climate": "Aktivera entiteter för klimatperspektiv från PTHBV.",
           "enable_precipitation": "Ta med nederbörd från PTHBV:s klimatbaserade griddata.",
-          "comparison_years": "Välj vilka tidigare år som ska visas som jämförelseentiteter."
+          "comparison_years": "Välj minst ett jämförelseår. Percentiler samt högsta och lägsta temperatur bygger på medelvärden för samma datum fram till samma timme de senaste 10 åren. Valen 20 och 30 lägger till ett värde vardera om data finns."
         }
       }
     },
     "error": {
+      "cannot_connect": "Det gick inte att ansluta till SMHI. Kontrollera nätverksanslutningen och försök igen.",
+      "invalid_response": "SMHI returnerade ett oväntat svar. Försök igen senare.",
+      "select_feature": "Välj minst ett av temperatur, vind eller klimatperspektiv.",
       "precipitation_requires_climate": "Nederbördsperspektiv kräver att klimatperspektiv är aktiverat.",
-      "reconfigure_required": "Konfigurera om integrationen och välj en kompatibel station innan datakällan aktiveras."
+      "select_comparison": "Välj minst ett historiskt jämförelseår.",
+      "reconfigure_required": "Välj Konfigurera om i platsens meny och välj en station för den nya datakällan.",
+      "reconfigure_history": "Minst en station saknar tillräcklig historik. Välj ett kortare intervall eller välj Konfigurera om i platsens meny för att välja år och station på nytt."
     }
   },
   "entity": {
@@ -172,7 +177,10 @@
         "name": "Aktuell vindhastighet"
       },
       "wind_direction": {
-        "name": "Vindriktning"
+        "name": "Vindriktning",
+        "state": {
+          "calm_or_variable": "Vindstilla eller växlande"
+        }
       },
       "wind_direction_degrees": {
         "name": "Vindriktning i grader"
@@ -212,9 +220,13 @@
     }
   },
   "issues": {
-    "station_unavailable": {
-      "title": "Den valda SMHI-stationen är inte tillgänglig",
-      "description": "SMHI-station {station_id} för datatypen {kind} är inte längre kompatibel. Öppna integrationens konfiguration och välj en annan kompatibel station. Integrationen byter inte station automatiskt."
+    "temperature_station_unavailable": {
+      "title": "Temperaturstationen behöver bytas",
+      "description": "SMHI-station {station_id} saknar data som krävs för temperatur. Välj Konfigurera om i platsens meny och välj en annan temperaturstation."
+    },
+    "wind_station_unavailable": {
+      "title": "Vindstationen behöver bytas",
+      "description": "SMHI-station {station_id} saknar data som krävs för vind. Välj Konfigurera om i platsens meny och välj en annan vindstation."
     }
   }
 }

@@ -1,0 +1,4 @@
+pytest-homeassistant==2026.12.2
+pytest-cov==7.0.0
+# Match Core's homeassistant/package_constraints.txt for the Bluetooth fixture.
+habluetooth==7.2.1

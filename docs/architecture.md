@@ -1,15 +1,6 @@
 # Arkitektur
 
-## Status och läsanvisning
-
-Det här dokumentet beskriver både den kod som finns i repositoryt och de verifieringsgrindar som återstår. Följande ord används konsekvent:
-
-- **Implementerat:** beteendet finns i aktuell kod.
-- **Beslutat kontrakt:** metod eller avgränsning är godkänd som mål men kan fortfarande sakna komplett implementation eller testbevis.
-- **Verifierat:** det finns ett aktuellt och reproducerbart test- eller livebevis.
-- **Öppen grind:** beteendet får inte betraktas som releaseklart ännu.
-
-Per 2026-09-03 är arkitekturen implementerad och lokalt verifierad med full pytest/coverage, hassfest och Home Assistant-liveprov. HACS repository/releasekontroll och CI är publiceringsgrindar eftersom repositoryt uttryckligen ska förbli lokalt och ocommittat.
+En installation kan hantera flera platser. Varje plats har en egen konfigurationspost, en koordinator och en privat cache. Se [installation](../README.md#installation) för användarinstruktioner och [testning](testing.md) för de kontroller som gäller inför en uppdatering.
 
 ## Systemöversikt
 
@@ -31,13 +22,13 @@ flowchart LR
 
 En config entry representerar en användarvald plats. Beständig identitet, koordinater och stationsval ligger i `ConfigEntry.data`; valbara funktioner och jämförelseår ligger i `ConfigEntry.options`. Ett slumpgenererat `location_id` används i device- och entity-identiteter så att stationer och options kan ändras utan att unique IDs byts.
 
-## Specialistteam och granskningsansvar
+## Ursprunglig granskning 2026-09-03
 
-Arbetet delades 2026-09-03 mellan följande specialistroller. Rapporterna är beslutsunderlag; huvudagenten behöver fortfarande verifiera kod och grindar själv.
+Rollerna nedan beskriver den första arkitekturgranskningen.
 
 | Roll | Viktigaste beslut eller granskning |
 |---|---|
-| Projektledare/teknisk ledare | Scope, fasordning, ocommittad lokal leverans och stoppvillkor |
+| Projektledare/teknisk ledare | Omfattning, ordningsföljd och stoppvillkor |
 | SMHI API-specialist | Officiell API-matris, MetObs-parametrar, PTHBV-kontrakt, cacheheaders, kvalitet och liveprober |
 | Home Assistant-integrationsutvecklare | `ConfigEntry.runtime_data`, coordinator-lifecycle, config/options/reconfigure flow, entity naming, diagnostics och Repairs |
 | Data- och beräkningsspecialist | UTC/lokal tid, fysiska DST-timmar, skottdag, 75-procentsgrind, midrank och cirkulär vindriktning |
@@ -101,11 +92,11 @@ Runtime-objektet innehåller:
 
 ### Unload och removal
 
-Platforms unloadas genom Home Assistants standardlifecycle. När en config entry tas bort rensas endast den entryns cachekatalog. Koden öppnar inga egna långlivade HTTP-sessioner och ska därför inte stänga Home Assistants delade session.
+Home Assistant laddar ur plattformarna vid omladdning. När användaren tar bort en plats rensar integrationen den platsens cache och reparationsärenden för stationer. Home Assistant äger den delade HTTP-sessionen.
 
 ### Migration
 
-Entry-version 1, minor version 1, lägger till ett beständigt `location_id` för äldre entries. Andra entry-versioner avvisas i migrationen. Migreringsbeteendet behöver fortfarande komplett integrationstest.
+Konfigurationspostens schemaversion är skild från integrationens paketversion. Vid migrering från schema 1.0 till 1.1 lägger integrationen till ett beständigt `location_id`. Den avvisar andra huvudversioner. [Migreringstesterna](../tests/test_init.py) kontrollerar att befintliga data bevaras och att en ny körning lämnar en redan migrerad post orörd.
 
 ## Config flow och ägarskap av data
 
@@ -132,9 +123,15 @@ Den aktuella implementationen använder en coordinator med 30 minuters update in
 5. beräknar värden och små provenance-attribut;
 6. publicerar source status till entities och diagnostics.
 
-Historik uppdateras när lokalt datum ändras. Cache med högst 28 dagars ålder återanvänds för corrected archive och PTHBV. Om en ny hämtning misslyckas används äldre, checksummeverifierad cache när den finns.
+Första uppdateringen hämtar aktuella observationer. En bakgrundsuppgift knuten till konfigurationsposten startar sedan historiken. Om historiken tar mer än en sekund publicerar koordinatorn tillgängliga värden och fyller på när fler källor blir klara. Home Assistant kan avbryta hela uppgiftsgruppen vid omladdning.
 
-Planen beskrev möjliga separata coordinators för aktuella och långlivade data. Koden använder en coordinator med internt separata refreshregler: first refresh hämtar bara aktuell data och den tunga historiken startas som en config-entry-bunden bakgrundsuppgift. Liveprovet visade cirka 3,6 sekunders setup och korrekt efterföljande cache-/historikfyllning.
+Vid första uppdateringen efter kl. 01 byter stationernas timjämförelser från föregående dags kl. 23 till dagens kl. 00. Medan ett tidigare tillgängligt stationsarkiv läses om behåller just de timjämförelserna sina värden och ursprungliga tidsattribut. Övriga källor kan uppdateras direkt. En pågående omläsning för det nya datumet räcker inte för att slå av färskhetsindikatorn. När respektive arkiv är klart gäller dess resultat, även vid fel eller saknade mätvärden. Dagens medel beräknas alltid med det nya datumets underlag.
+
+Stationernas jämförelsedatum följer den senast avslutade svenska timmen. Klimat och nederbörd följer dagens datum. `HistoryReader` läser och validerar underlag för fyra oberoende källor. Temperatur- och vindarkiven hör till respektive station. Normalperioden är fast. Endast den långa nederbördsserien får ett nytt slutår vid årsskiftet.
+
+Varje källa har eget datum, felstatus och omförsök. Vid upprepat fel väntar koordinatorn minst 30 minuter, sedan 1, 2, 4 och slutligen 6 timmar mellan försöken, inom den ordinarie uppdateringscykeln. En ny jämförelsedag kräver att rätt datum väljs ur underlaget. En lyckad hämtning återställer väntetiden. Lyckade källor för samma datum bearbetas inte på nytt vid en annan källas fel.
+
+Verifierade arkiv återanvänds i upp till 28 dagar. Vid källfel kan ett äldre validerat underlag användas för samma station eller plats, variabler och period. Diagnostiken redovisar `from_cache`, `stale`, datum för senaste försök, ursprunglig hämtning och HTTP-status separat. En cacheläsning flyttar inte fram tidpunkten för senaste lyckade nätanrop.
 
 ## Nätverksgräns
 
@@ -174,33 +171,22 @@ Varje config entry skapar en device för platsen. Alla entities har `has_entity_
 <location_id>_<entity_key>
 ```
 
-Sensorer hämtar ett beräknat värde ur coordinatorn. Om den specifika nyckeln saknar värde blir entityn unavailable. Detta isolerar en saknad datapunkt. Riktade coordinator- och entitytester finns, men källspecifik availability och partial-failure-beteende behöver fortfarande godkännas i full testsvit och liveprov.
+Sensorerna hämtar sina värden ur koordinatorn. Vid en saknad datapunkt blir den berörda sensorn otillgänglig. Övriga sensorer kan fortsätta uppdateras. [Testerna för återhämtning](../tests/test_history_recovery.py) kontrollerar hur tillfälliga källfel påverkar historiken.
 
 Attribut hålls små: källprodukt, stations-ID, observationstid, stickprovsstorlek och attribution när de finns. Fulla tidsserier exponeras inte till Recorder.
 
-## Release- och brancharkitektur
+## Versioner och distribution
 
-Repositoryts branchmodell är:
+Utveckling sker mot `dev`. Stegen `dev → beta` och `beta → main` använder riktiga merge-commits så att semantic-release kan läsa hela ändringshistoriken. På `beta` skapas utkast till förhandsversioner och på `main` utkast till stabila versioner. `dev` publicerar aldrig.
 
-```text
-feature/fix → dev → beta → main
-```
+Vid publicering kontrollerar arbetsflödet att taggen och grenspetsen pekar på den publicerade revisionen. [En förhandsversion](../.github/workflows/sync-after-pre-release.yml) synkroniserar `dev` med `beta`. [En stabil version](../.github/workflows/sync-after-release.yml) uppdaterar `beta` och `dev` atomiskt till samma revision som `main`. Återsynkning kräver fast-forward. Om grenarna har gått isär krävs en granskad sammanslagning.
 
-- `beta` ger semantic-release prerelease.
-- `main` ger stabil release.
-- `dev` är integrationsbranch och analyseras inte som releasebranch.
-- Promotion ska ske med riktiga merge commits.
+[Byggskriptet](../scripts/build_release.py) lägger komponentens innehåll direkt i roten av `smhi_weather_context.zip`. Komponentfilerna ligger i roten. Under `brand/` ligger `icon.png` (256 × 256 pixlar) och `icon@2x.png` (512 × 512 pixlar). Under `translations/` ligger språkfilerna. Endast ZIP-filens manifest får versionsnumret för utgåvan. Normaliserade tidsstämplar och filrättigheter gör att två rena byggen kan jämföras byte för byte. En SHA-256-kontrollsumma och en komponentförteckning i SPDX-format följer med separat.
 
-Releaseverktyget bygger en flat HACS-zip med normaliserade timestamps och rättigheter, injicerar version endast i artifactets manifest och skapar SHA-256 samt SPDX 2.3-SBOM. Två rena byggen ska vara byteidentiska. Ett riktigt semantic-release dry-run kräver Git-historik och brancher och är därför en framtida, uttryckligen godkänd grind.
+[Installationsinformationen](../hacs.json) anger filnamn, ZIP-format och lägsta Core-version. Home Assistant använder Marketplace från 2026.11. HACS är installationsvägen för 2026.9 och 2026.10. I [manifestet](../custom_components/smhi_weather_context/manifest.json) anger `weather_alerts` vilken kategori integrationen tillhör. Integrationen visar observationer och jämförelser. Den skickar inga vädervarningar. Installation via egen länk och granskning för den gemensamma katalogen är separata processer.
 
-## Verifiering och kvarvarande begränsningar
+## Begränsningar
 
-- Lokal verifiering 2026-09-03 gav 223 godkända tester och 99,80 procent total branch coverage. Se testdokumentet för reproducerbara kommandon.
-- `PARALLEL_UPDATES = 0` är deklarerat för coordinatorstyrda platforms; loggning exakt en gång vid bortfall/återhämtning är inte styrkt.
-- Stationsrankningen använder ännu inte verifierad faktisk luckfrihet eller kvalitetsandel.
-- Cachen är entry-isolerad; planens idé om delning av ofarlig gemensam stationscache är inte implementerad.
-- PTHBV:s färska data saknar kvalitets-/preliminärmarkering och används därför inte som “slutligt kontrollerad” aktuell observation.
-- Liveinstallation, restart, loggar, entity metadata och byteparitet verifierades i utvecklingsinstansen 2026-09-03.
-- Aktuella GitHub Actions-resultat finns i repositoryts Actions-flik. En riktig HACS-nedladdning kräver en publicerad releaseasset.
-
-Se [Testning](testing.md) för exakta grindar. Den privata lokala driftsloggen distribueras inte med repositoryt.
+- Stationsvalet utgår från tillgängliga perioder och avstånd. Metadata garanterar varken obrutna tidsserier eller en viss andel godkända mätningar.
+- Varje plats har egen cache även om två platser använder samma station.
+- PTHBV saknar kvalitetsmarkering för färska dygn. Aktuella observationer kommer från MetObs.

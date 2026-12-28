@@ -163,8 +163,8 @@ def percentile_rank(
 
 
 def vector_mean_degrees(values: Iterable[float]) -> float | None:
-    """Return circular vector mean in meteorological degrees."""
-    clean = [value % 360 for value in values if math.isfinite(value)]
+    """Average SMHI bearings, ignoring directionless wind and using 360 for north."""
+    clean = [value % 360 for value in values if value != 0 and math.isfinite(value)]
     if not clean:
         return None
     sine = fmean(math.sin(math.radians(value)) for value in clean)
@@ -173,13 +173,16 @@ def vector_mean_degrees(values: Iterable[float]) -> float | None:
         cosine, 0.0, abs_tol=1e-12
     ):
         return None
-    return round(math.degrees(math.atan2(sine, cosine)) % 360, 1) % 360
+    bearing = round(math.degrees(math.atan2(sine, cosine)) % 360, 1)
+    return 360.0 if bearing == 0 else bearing
 
 
 def compass_direction(degrees: float | None) -> str | None:
-    """Map degrees to a 16-sector compass abbreviation."""
+    """Map SMHI observations to a compass sector or the directionless state."""
     if degrees is None or not math.isfinite(degrees):
         return None
+    if degrees == 0:
+        return "calm_or_variable"
     return COMPASS_16[int((degrees % 360 + 11.25) // 22.5) % 16]
 
 

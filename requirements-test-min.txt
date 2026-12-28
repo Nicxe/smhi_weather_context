@@ -1,0 +1,5 @@
+# Core 2026.9.0 predates the official pytest-homeassistant package.
+pytest-homeassistant-custom-component==0.13.363
+pytest-cov==7.1.0
+# Match Core's homeassistant/package_constraints.txt for the Bluetooth fixture.
+habluetooth==6.26.11

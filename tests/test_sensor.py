@@ -53,6 +53,7 @@ def _entry(
         data=WeatherContextData(values=values or {}), last_update_success=True
     )
     return SimpleNamespace(
+        entry_id="test-entry",
         data={CONF_LOCATION_ID: location_id},
         runtime_data=SimpleNamespace(
             coordinator=coordinator, options=_options(name=name, station=station)
@@ -84,17 +85,18 @@ async def test_unique_id_is_stable_across_rename_and_station_change() -> None:
 
     assert first.unique_id == "stable-location-id_temperature_now"
     assert second.unique_id == first.unique_id
-    assert first.device_info["identifiers"] == {
-        ("smhi_weather_context", "stable-location-id")
-    }
+    # DeviceInfo was a TypedDict in the oldest supported Core.
+    info = first.device_info
+    identifiers = info["identifiers"] if isinstance(info, dict) else info.identifiers
+    assert identifiers == {("smhi_weather_context", "stable-location-id")}
 
 
-async def test_setup_exposes_only_enabled_feature_descriptions() -> None:
+async def test_setup_exposes_only_enabled_feature_descriptions(hass) -> None:
     """Entity creation follows feature options without producing hidden wind data."""
     entry = _entry()
     entities: list[SmhiContextSensor] = []
 
-    await async_setup_entry(None, entry, lambda generated: entities.extend(generated))
+    await async_setup_entry(hass, entry, lambda generated: entities.extend(generated))
 
     keys = {entity.entity_description.key for entity in entities}
     assert {description.key for description in DIAGNOSTIC_DESCRIPTIONS} <= keys
@@ -174,5 +176,6 @@ async def test_dynamic_description_contract(
     assert description.translation_key == translation_key
     assert description.translation_placeholders == {"years": "10"}
     assert description.native_unit_of_measurement == unit
-    assert description.state_class is SensorStateClass.MEASUREMENT
+    assert description.state_class is None
+    assert description.historical
     assert description.entity_registry_enabled_default is False

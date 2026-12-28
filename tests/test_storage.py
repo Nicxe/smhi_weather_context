@@ -54,6 +54,42 @@ async def test_corrupt_json_and_unknown_version_are_rejected(tmp_path: Path) -> 
     assert await cache.async_get("history") is None
 
 
+@pytest.mark.parametrize("content", ["null", "[]", "123", '"invalid"'])
+async def test_non_object_records_are_cache_misses(
+    tmp_path: Path, content: str
+) -> None:
+    """A parseable JSON file does not necessarily contain a cache record."""
+    cache = SourceCache(_Hass(tmp_path), "entry-a")
+    path = cache._path("history")
+    path.parent.mkdir(parents=True)
+    path.write_text(content, encoding="utf-8")
+
+    assert await cache.async_get("history") is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("version", True),
+        ("version", 1.0),
+        ("stored_at", None),
+        ("metadata", []),
+        ("payload", 123),
+    ],
+)
+async def test_cache_record_fields_are_not_coerced(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    """Type conversions must not turn a malformed file into a valid cache hit."""
+    cache = SourceCache(_Hass(tmp_path), "entry-a")
+    await cache.async_set("history", "123")
+    record = _serialized_record(cache, "history")
+    record[field] = value
+    cache._path("history").write_text(json.dumps(record), encoding="utf-8")
+
+    assert await cache.async_get("history") is None
+
+
 async def test_payload_checksum_mismatch_is_rejected(tmp_path: Path) -> None:
     """A modified payload must never be returned as a valid cache hit."""
     cache = SourceCache(_Hass(tmp_path), "entry-a")

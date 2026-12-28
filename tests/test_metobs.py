@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 import json
 import math
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from custom_components.smhi_weather_context.api import SmhiApiResponseError
-from custom_components.smhi_weather_context.const import METOBS_BASE_URL
+from custom_components.smhi_weather_context.calculations import day_mean_through_hour
+from custom_components.smhi_weather_context.const import (
+    METOBS_BASE_URL,
+    PARAM_WIND_DIRECTION,
+)
 from custom_components.smhi_weather_context.metobs import (
     MetObsClient,
     parse_archive_for_dates,
@@ -94,6 +99,43 @@ async def test_station_validation_requires_current_and_archive_periods(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("periods", [None, "text", [], [None], [{}], [{"key": []}]])
+async def test_malformed_period_list_is_inconclusive(periods) -> None:
+    """Malformed station metadata cannot establish permanent incompatibility."""
+    api = StubApi(json_data={"period": periods})
+    with pytest.raises(SmhiApiResponseError, match="period"):
+        await MetObsClient(api).async_validate_station(1, 71420)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 410, 403])
+async def test_only_confirmed_missing_station_is_incompatible(status) -> None:
+    api = StubApi()
+    error = SmhiApiResponseError("station HTTP error", http_status=status)
+    with patch.object(api, "async_get_json", side_effect=error):
+        if status == 403:
+            with pytest.raises(SmhiApiResponseError):
+                await MetObsClient(api).async_validate_station(1, 71420)
+        else:
+            assert not await MetObsClient(api).async_validate_station(1, 71420)
+
+
+@pytest.mark.asyncio
+async def test_wind_direction_rejects_impossible_values_before_normalization() -> None:
+    """Keep 0 and 360 distinct while rejecting out-of-range observations."""
+    payload = {
+        "value": [
+            {"date": 1788447600000, "value": str(value), "quality": "G"}
+            for value in (0, 360, -1, 361, 999)
+        ],
+    }
+    data, _ = await MetObsClient(StubApi(json_data=payload)).async_latest_day(
+        PARAM_WIND_DIRECTION, 71420
+    )
+    assert [observation.value for observation in data] == [0, 360]
+
+
+@pytest.mark.asyncio
 async def test_latest_day_parses_verified_values_and_utc_milliseconds() -> None:
     api = StubApi(json_data=load_json("api_metobs_latest_day.json"))
 
@@ -163,6 +205,62 @@ def test_archive_parser_finds_dynamic_header_and_selected_dates() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("local_day", "first_utc", "hours"),
+    [
+        (date(2025, 1, 1), datetime(2024, 12, 31, 23, tzinfo=UTC), 24),
+        (date(2025, 7, 1), datetime(2025, 6, 30, 22, tzinfo=UTC), 24),
+        (date(2024, 3, 31), datetime(2024, 3, 30, 23, tzinfo=UTC), 23),
+        (date(2024, 10, 27), datetime(2024, 10, 26, 22, tzinfo=UTC), 25),
+    ],
+)
+def test_archive_parser_selects_exact_swedish_day(
+    local_day: date, first_utc: datetime, hours: int
+) -> None:
+    """Include every physical hour and exclude both neighbouring days."""
+    rows = ["Datum;Tid (UTC);Lufttemperatur;Kvalitet"]
+    for offset in range(-1, hours + 1):
+        instant = first_utc + timedelta(hours=offset)
+        rows.append(f"{instant:%Y-%m-%d;%H:%M:%S};{offset};G")
+
+    observations = parse_archive_for_dates(
+        "\n".join(rows),
+        month=local_day.month,
+        day=local_day.day,
+        years={local_day.year},
+    )
+
+    assert [(item.time, item.value) for item in observations] == [
+        (first_utc + timedelta(hours=i), float(i)) for i in range(hours)
+    ]
+    assert day_mean_through_hour(observations, observations[-1].time) == (
+        (hours - 1) / 2,
+        hours,
+        hours,
+    )
+
+
+def test_archive_parser_skips_missing_leap_dates_without_substitution() -> None:
+    """Only real February 29 dates contribute, including their local midnight."""
+    text = "\n".join(
+        [
+            "Datum;Tid (UTC);Lufttemperatur;Kvalitet",
+            "2020-02-28;23:00:00;1.0;G",
+            "2023-02-28;23:00:00;2.0;G",
+            "2024-02-28;22:59:59;3.0;G",
+            "2024-02-28;23:00:00;4.0;Y",
+            "2024-02-29;22:59:59;5.0;G",
+            "2024-02-29;23:00:00;6.0;G",
+        ]
+    )
+
+    observations = parse_archive_for_dates(
+        text, month=2, day=29, years={2020, 2023, 2024}
+    )
+
+    assert [item.value for item in observations] == [1.0, 4.0, 5.0]
+
+
 def test_archive_parser_rejects_red_and_unknown_quality_codes() -> None:
     text = "\n".join(
         [
@@ -183,6 +281,45 @@ def test_archive_parser_rejects_red_and_unknown_quality_codes() -> None:
 def test_archive_parser_requires_data_header() -> None:
     with pytest.raises(SmhiApiResponseError, match="header is missing"):
         parse_archive_for_dates("metadata only", month=9, day=3, years={1991})
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "Datum;Tid (UTC);Varde;Kvalitet\n",
+        "Datum;Tid (UTC);Varde;Kvalitet\n<html>unavailable</html>",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-04-31;00:00:00;13.2;G",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;24:00:00;13.2;G",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;04:05+02;13.2;G",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-W10-5;00:00:00;13.2;G",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;00:00:00;NaN;G",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;00:00:00;13.2;",
+        "Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;00:00:00;13.2;G\nbad\nbad",
+        'Datum;Tid (UTC);Varde;Kvalitet\n1991-05-01;00:00:00;13.2;G\n"truncated',
+        "Datum;Tid (UTC);Varde\n1991-05-01;00:00:00;13.2;G",
+        "Datum;Tid (UTC);;Kvalitet\n1991-05-01;00:00:00;13.2;G",
+        "Datum;Tid (UTC);Kvalitet;Varde\n1991-05-01;00:00:00;13.2;G",
+        "Datum;Tid (CET);Varde;Kvalitet\n1991-05-01;00:00:00;13.2;G",
+    ],
+)
+def test_invalid_archive_is_rejected_even_without_matching_date(content: str) -> None:
+    """Unusable CSV must never be treated as evidence of a day without samples."""
+    with pytest.raises(SmhiApiResponseError, match="MetObs archive"):
+        parse_archive_for_dates(content, month=9, day=3, years={2025})
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        "1991-05-01;00:00:00;13.2;G",
+        "2025-09-03;00:00:00;13.2;R",
+        "2025-09-03;00:00:00;13.2;X",
+    ],
+)
+def test_valid_archive_without_usable_samples_is_not_corrupt(row: str) -> None:
+    """Missing dates and rejected observations are valid archive outcomes."""
+    content = f"Datum;Tid (UTC);Vindhastighet;Kvalitet;;\r\n{row};;\r\n\r\n"
+    assert parse_archive_for_dates(content, month=9, day=3, years={2025}) == []
 
 
 @pytest.mark.asyncio

@@ -23,7 +23,7 @@ async def async_setup_entry(
 
 
 class SmhiDataFreshBinarySensor(SmhiWeatherContextEntity, BinarySensorEntity):
-    """Indicate whether every enabled current SMHI source is fresh."""
+    """Indicate whether all requested observations and historical sources are fresh."""
 
     _attr_translation_key = "smhi_data_fresh"
     _attr_entity_category = EntityCategory.DIAGNOSTIC

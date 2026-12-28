@@ -9,12 +9,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+from ha_compat import MockConfigEntry
 from homeassistant import config_entries
 from homeassistant.const import CONF_LATITUDE, CONF_LONGITUDE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult, FlowResultType
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.smhi_weather_context.api import (
     SmhiApiConnectionError,
@@ -383,12 +383,15 @@ def _runtime_entry(
         last_update_success=update_success,
     )
     return SimpleNamespace(
+        entry_id="test-entry",
         data={CONF_LOCATION_ID: "platform-location"},
         runtime_data=SimpleNamespace(options=options, coordinator=coordinator),
     )
 
 
-async def test_sensor_platform_handles_all_enabled_and_disabled_descriptions() -> None:
+async def test_sensor_platform_handles_all_enabled_and_disabled_descriptions(
+    hass,
+) -> None:
     """Set up every optional sensor and preserve registry default choices."""
     entities: list[SmhiContextSensor] = []
     entry = _runtime_entry(
@@ -399,7 +402,7 @@ async def test_sensor_platform_handles_all_enabled_and_disabled_descriptions() -
             precipitation=True,
         )
     )
-    await async_setup_sensors(None, entry, lambda items: entities.extend(items))
+    await async_setup_sensors(hass, entry, lambda items: entities.extend(items))
 
     by_key = {entity.entity_description.key: entity for entity in entities}
     static_keys = {
@@ -435,7 +438,7 @@ async def test_sensor_platform_handles_all_enabled_and_disabled_descriptions() -
 
     disabled: list[SmhiContextSensor] = []
     await async_setup_sensors(
-        None,
+        hass,
         _runtime_entry(
             _entry_options(
                 temperature=False,
@@ -452,7 +455,7 @@ async def test_sensor_platform_handles_all_enabled_and_disabled_descriptions() -
     }
 
 
-async def test_climate_without_temperature_and_binary_platform_setup() -> None:
+async def test_climate_without_temperature_and_binary_platform_setup(hass) -> None:
     """Skip temperature anomaly while setting up wind, climate, and freshness."""
     options = _entry_options(
         temperature=False,
@@ -465,7 +468,7 @@ async def test_climate_without_temperature_and_binary_platform_setup() -> None:
     sensors: list[SmhiContextSensor] = []
     binaries: list[SmhiDataFreshBinarySensor] = []
 
-    await async_setup_sensors(None, entry, lambda items: sensors.extend(items))
+    await async_setup_sensors(hass, entry, lambda items: sensors.extend(items))
     await async_setup_binary_sensors(None, entry, lambda items: binaries.extend(items))
 
     keys = {item.entity_description.key for item in sensors}

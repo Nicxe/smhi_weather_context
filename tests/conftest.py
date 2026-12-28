@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
+from unittest.mock import Mock, patch
 
+from ha_compat import MockConfigEntry
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.smhi_weather_context import coordinator as coordinator_module
 from custom_components.smhi_weather_context.api import SmhiApiClient
 from custom_components.smhi_weather_context.const import (
     CONF_COMPARISON_YEARS,
@@ -112,3 +115,11 @@ def smhi_config_entry() -> MockConfigEntry:
         version=1,
         minor_version=1,
     )
+
+
+@pytest.fixture
+def clock() -> Iterator[Mock]:
+    """Freeze only the coordinator clock; keep real datetime parsing available."""
+    with patch.object(coordinator_module, "datetime", wraps=datetime) as frozen:
+        frozen.now.return_value = datetime(2026, 9, 3, 10, tzinfo=UTC)
+        yield frozen

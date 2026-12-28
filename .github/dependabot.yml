@@ -13,7 +13,7 @@ updates:
     labels:
       - dependencies
     ignore:
-      # Release config 1.2.3 requires >=8 <10; revisit when its peer range changes.
+      # Release config 1.6.0 supports >=8 <11. Review its peer range before v11.
       - dependency-name: conventional-changelog-conventionalcommits
         update-types:
           - version-update:semver-major
@@ -25,6 +25,23 @@ updates:
           - "@semantic-release/*"
           - conventional-changelog-conventionalcommits
           - semantic-release
+
+  # Review the pinned Core versions and Bluetooth constraints with the CI matrix.
+  - package-ecosystem: pip
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: chore(deps-dev)
+    labels:
+      - dependencies
+    groups:
+      test-environment:
+        patterns:
+          - "pytest-homeassistant*"
+          - "habluetooth"
 
   - package-ecosystem: github-actions
     directory: /

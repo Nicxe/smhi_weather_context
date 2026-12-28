@@ -13,22 +13,31 @@ import zipfile
 
 DOMAIN = "smhi_weather_context"
 ZIP_TIME = (2026, 1, 1, 0, 0, 0)
-ALLOWED_EXTENSIONS = {".json", ".png", ".py", ".yaml", ".yml"}
-TEXT_EXTENSIONS = {".json", ".py", ".yaml", ".yml"}
-EXCLUDED_DIRECTORIES = {
-    ".mypy_cache",
-    ".pytest_cache",
-    ".ruff_cache",
-    "__pycache__",
-    "fixtures",
-    "tests",
-}
-EXCLUDED_FILES = {
-    ".DS_Store",
-    "AGENTS.md",
-    "CLAUDE.md",
-    "quality_scale.yaml",
-}
+# A new module or asset needs an explicit distribution decision.
+RUNTIME_FILES = (
+    "__init__.py",
+    "api.py",
+    "binary_sensor.py",
+    "brand/icon.png",
+    "brand/icon@2x.png",
+    "calculations.py",
+    "config_flow.py",
+    "const.py",
+    "coordinator.py",
+    "diagnostics.py",
+    "entity.py",
+    "history.py",
+    "manifest.json",
+    "metobs.py",
+    "models.py",
+    "pthbv.py",
+    "repairs.py",
+    "sensor.py",
+    "storage.py",
+    "translations/en.json",
+    "translations/sv.json",
+)
+TEXT_EXTENSIONS = {".json", ".py"}
 SECRET_PATTERNS = {
     "private key": re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
     "GitHub token": re.compile(r"\bgh[opsu]_[A-Za-z0-9]{30,}\b"),
@@ -44,27 +53,20 @@ def _runtime_files(component: Path) -> list[Path]:
     if not component.is_dir():
         raise ValueError(f"component directory does not exist: {component}")
 
-    files: list[Path] = []
     for path in component.rglob("*"):
         if path.is_symlink():
             raise ValueError(f"release input must not contain symlinks: {path}")
+        if (
+            path.parent == component
+            and path.suffix == ".py"
+            and path.name not in RUNTIME_FILES
+        ):
+            raise ValueError(f"unlisted Python module: {path.name}")
+
+    files = [component / name for name in RUNTIME_FILES]
+    for path in files:
         if not path.is_file():
-            continue
-
-        relative = path.relative_to(component)
-        if any(part in EXCLUDED_DIRECTORIES for part in relative.parts):
-            continue
-        if relative.name in EXCLUDED_FILES:
-            continue
-        if path.suffix.lower() not in ALLOWED_EXTENSIONS:
-            continue
-        files.append(path)
-
-    files.sort(key=lambda item: item.relative_to(component).as_posix())
-    if component / "manifest.json" not in files:
-        raise ValueError("release input is missing manifest.json")
-    if component / "__init__.py" not in files:
-        raise ValueError("release input is missing __init__.py")
+            raise ValueError(f"release input is missing {path.relative_to(component)}")
     return files
 
 

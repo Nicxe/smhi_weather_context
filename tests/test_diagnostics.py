@@ -11,6 +11,7 @@ import pytest
 from custom_components.smhi_weather_context.diagnostics import (
     async_get_config_entry_diagnostics,
 )
+from custom_components.smhi_weather_context.models import SourceStatus
 
 pytestmark = pytest.mark.asyncio
 
@@ -20,7 +21,7 @@ REDACTED = "**REDACTED**"
 
 def _entry(
     *,
-    source_status: dict[str, SimpleNamespace] | None = None,
+    source_status: dict[str, SimpleNamespace | SourceStatus] | None = None,
     values: dict[str, object] | None = None,
     source_exception: Exception | None = None,
     comparison_years: tuple[int, ...] = (1, 2, 3, 10),
@@ -112,6 +113,9 @@ async def test_diagnostics_schema_is_a_positive_allowlist() -> None:
         "last_success",
         "http_status",
         "error_type",
+        "from_cache",
+        "period_start",
+        "period_end",
     }
     serialized = _serialized(payload)
     assert "PRIVATE TOKEN SENTINEL" not in serialized
@@ -229,6 +233,64 @@ async def test_diagnostics_exposes_safe_refresh_status_and_separate_history() ->
     assert statuses["climate"]["http_status"] == 503
     assert statuses["climate"]["last_attempt"] == attempted_at
     assert statuses["climate"]["last_success"] == succeeded_at
+
+
+async def test_cached_normals_and_failed_precipitation_have_separate_status() -> None:
+    """Keep the original download time and period visible across a failed refresh."""
+    downloaded = datetime(2026, 12, 24, 12, tzinfo=UTC)
+    attempted = datetime(2027, 1, 1, 1, tzinfo=UTC)
+    entry = _entry(
+        source_status={
+            "climate": SourceStatus(
+                available=True,
+                from_cache=True,
+                period_start=1991,
+                period_end=2020,
+                last_update=downloaded,
+                last_success=downloaded,
+                last_attempt=attempted,
+            ),
+            "precipitation_history": SourceStatus(
+                available=False,
+                last_attempt=attempted,
+                error="SmhiApiUnavailableError",
+                http_status=503,
+            ),
+        }
+    )
+    payload = await async_get_config_entry_diagnostics(SimpleNamespace(), entry)
+    statuses = payload["coordinator"]["source_status"]
+    climate = statuses["climate"]
+    assert climate["from_cache"] is True
+    assert (climate["period_start"], climate["period_end"]) == (1991, 2020)
+    assert climate["last_success"] == climate["last_update"] == downloaded
+    assert climate["last_attempt"] == attempted
+    precipitation = statuses["precipitation_history"]
+    assert precipitation["from_cache"] is False
+    assert precipitation["period_start"] is precipitation["period_end"] is None
+    assert precipitation["last_success"] is None
+    assert precipitation["http_status"] == 503
+
+
+@pytest.mark.parametrize("invalid", [True, 999, 10000, 2020.0, "PRIVATE PERIOD"])
+async def test_diagnostics_rejects_unsafe_cache_metadata(invalid: object) -> None:
+    """Do not include arbitrary cache metadata in support bundles."""
+    status = SimpleNamespace(
+        available=False,
+        stale=False,
+        last_update=None,
+        error=None,
+        from_cache="PRIVATE CACHE",
+        period_start=invalid,
+        period_end=invalid,
+    )
+    payload = await async_get_config_entry_diagnostics(
+        SimpleNamespace(), _entry(source_status={"precipitation_history": status})
+    )
+    exposed = payload["coordinator"]["source_status"]["precipitation_history"]
+    assert exposed["from_cache"] is False
+    assert exposed["period_start"] is exposed["period_end"] is None
+    assert "PRIVATE" not in _serialized(payload)
 
 
 @pytest.mark.parametrize("http_status", [None, 99, 600, True, 503.0, "PRIVATE STATUS"])

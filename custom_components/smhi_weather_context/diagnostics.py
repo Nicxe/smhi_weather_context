@@ -18,6 +18,7 @@ ALLOWED_SOURCES = frozenset(
         "wind_gust",
         "wind_history",
         "climate",
+        "precipitation_history",
     }
 )
 SAFE_ERROR_TYPE = re.compile(r"^[A-Za-z][A-Za-z0-9_.]{0,63}$")
@@ -59,6 +60,11 @@ def _safe_error_type(value: str | None) -> str | None:
 def _safe_http_status(value: object) -> int | None:
     """Expose only an HTTP status number, never a provider-controlled string."""
     return value if type(value) is int and 100 <= value <= 599 else None
+
+
+def _safe_period_year(value: object) -> int | None:
+    """Limit coverage metadata to four-digit calendar years."""
+    return value if type(value) is int and 1000 <= value <= 9999 else None
 
 
 def _safe_timestamp(value: object) -> datetime | None:
@@ -109,6 +115,13 @@ async def async_get_config_entry_diagnostics(
                 key: {
                     "available": status.available,
                     "stale": status.stale,
+                    "from_cache": getattr(status, "from_cache", False) is True,
+                    "period_start": _safe_period_year(
+                        getattr(status, "period_start", None)
+                    ),
+                    "period_end": _safe_period_year(
+                        getattr(status, "period_end", None)
+                    ),
                     "last_update": _safe_timestamp(status.last_update),
                     "last_attempt": _safe_timestamp(
                         getattr(status, "last_attempt", None)

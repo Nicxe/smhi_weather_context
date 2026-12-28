@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from functools import partial
-import json
 import logging
 from typing import Any
 
@@ -13,8 +13,9 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .api import SmhiApiError
+from .api import SmhiApiError, SmhiApiResponseError
 from .calculations import (
+    LOCAL_TZ,
     compass_direction,
     completed_local_hour,
     corresponding_hour,
@@ -37,9 +38,10 @@ from .const import (
     PARAM_WIND_SPEED,
     STALE_AFTER,
 )
-from .metobs import MetObsClient, parse_archive_for_dates
+from .history import NORMAL_PERIOD, DailyHistory, HistoryReader
+from .metobs import MetObsClient
 from .models import EntryOptions, Observation, SourceStatus, WeatherContextData
-from .pthbv import PthbvClient, validate_daily_data, values_for_calendar_date
+from .pthbv import PthbvClient
 from .repairs import async_clear_station_issue, async_create_station_issue
 from .storage import SourceCache
 
@@ -70,10 +72,10 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         self.options = options
         self._entry = config_entry
         self.metobs = metobs
-        self.pthbv = pthbv
-        self.cache = cache
-        self._history_date: date | None = None
-        self._history_values_date: date | None = None
+        self._reader = HistoryReader(hass, options, metobs, pthbv, cache)
+        self._history_dates: dict[str, date] = {}
+        self._history_retries: dict[str, tuple[date, int, datetime]] = {}
+        self._precipitation_normals: dict[int, float] = {}
         self._temperature_history: list[Observation] = []
         self._wind_history: list[Observation] = []
         self._climate_values: dict[int, float] = {}
@@ -82,7 +84,7 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         self._history_status: dict[str, SourceStatus] = {}
         self._current_status: dict[str, SourceStatus] = {}
         self._stations_validated_at: datetime | None = None
-        self._invalid_station_kinds: set[str] = set()
+        self._invalid_sources: set[str] = set()
         self._history_enabled = history_enabled
 
     def enable_history(self) -> None:
@@ -123,6 +125,22 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         except SmhiApiError as err:
             raise UpdateFailed(str(err)) from err
 
+    def _observation_sources(self) -> dict[str, tuple[str, int, int]]:
+        """Map each observation to its Repairs group, parameter and station."""
+        sources = {}
+        if self.options.enable_temperature:
+            sources["temperature"] = (
+                "temperature",
+                PARAM_TEMPERATURE,
+                self.options.temperature_station_id,
+            )
+        if self.options.enable_wind:
+            station = self.options.wind_station_id
+            sources["wind_speed"] = ("wind", PARAM_WIND_SPEED, station)
+            sources["wind_direction"] = ("wind", PARAM_WIND_DIRECTION, station)
+            sources["wind_gust"] = ("wind", PARAM_WIND_GUST, station)
+        return sources
+
     async def _async_validate_stations(self) -> None:
         now = datetime.now(UTC)
         if (
@@ -130,91 +148,62 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
             and now - self._stations_validated_at < timedelta(days=1)
         ):
             return
-        checks: list[tuple[str, int, int]] = []
-        if self.options.enable_temperature:
-            checks.append(
-                (
-                    "temperature",
-                    PARAM_TEMPERATURE,
-                    self.options.temperature_station_id,
-                )
-            )
-        if self.options.enable_wind:
-            checks.extend(
-                ("wind", parameter, self.options.wind_station_id)
-                for parameter in (
-                    PARAM_WIND_SPEED,
-                    PARAM_WIND_DIRECTION,
-                    PARAM_WIND_GUST,
-                )
-            )
+        checks = self._observation_sources()
         results = await asyncio.gather(
             *(
                 self.metobs.async_validate_station(parameter, station_id)
-                for _, parameter, station_id in checks
-            )
+                for _, parameter, station_id in checks.values()
+            ),
+            return_exceptions=True,
         )
-        by_kind: dict[str, list[tuple[int, bool]]] = {}
-        for (kind, _, station_id), valid in zip(checks, results, strict=True):
-            by_kind.setdefault(kind, []).append((station_id, valid))
-        for kind, validations in by_kind.items():
-            invalid = next(
-                ((station_id, valid) for station_id, valid in validations if not valid),
-                None,
-            )
-            if invalid is not None:
-                station_id = invalid[0]
-                self._invalid_station_kinds.add(kind)
+        stations: dict[str, int] = {}
+        incompatible: set[str] = set()
+        inconclusive: set[str] = set()
+        for name, valid in zip(checks, results, strict=True):
+            kind, _, station_id = checks[name]
+            stations[kind] = station_id
+            if isinstance(valid, SmhiApiError):
+                # Metadata being offline says nothing about station compatibility.
+                inconclusive.add(kind)
+                continue
+            if isinstance(valid, BaseException):
+                raise valid
+            if valid:
+                self._invalid_sources.discard(name)
+                continue
+            self._invalid_sources.add(name)
+            incompatible.add(kind)
+            if name in {"temperature", "wind_speed"}:
+                # Do not publish yesterday's archive through a live sibling.
+                self._apply_history(kind, DailyHistory())
+                self._history_dates.pop(kind, None)
+                self._history_status.pop(kind, None)
+                self._history_retries.pop(kind, None)
+        for kind, station_id in stations.items():
+            if kind in incompatible:
                 async_create_station_issue(
                     self.hass,
                     self._entry.entry_id,
                     kind,
                     station_id,
                 )
-            else:
-                self._invalid_station_kinds.discard(kind)
+            elif kind not in inconclusive:
                 async_clear_station_issue(self.hass, self._entry.entry_id, kind)
         self._stations_validated_at = now
 
     async def _async_build_data(self) -> WeatherContextData:
         now = datetime.now(UTC)
         target = completed_local_hour(now)
+        today = now.astimezone(LOCAL_TZ).date()
         current_tasks: dict[str, Any] = {}
         statuses: dict[str, SourceStatus] = {}
-        if (
-            self.options.enable_temperature
-            and "temperature" in self._invalid_station_kinds
-        ):
-            statuses["temperature"] = self._failed_status(
-                self._current_status.get("temperature"), now, "StationUnavailable"
-            )
-        elif self.options.enable_temperature:
-            current_tasks["temperature"] = self.metobs.async_latest_day(
-                PARAM_TEMPERATURE, self.options.temperature_station_id
-            )
-        if self.options.enable_wind and "wind" in self._invalid_station_kinds:
-            statuses.update(
-                {
-                    key: self._failed_status(
-                        self._current_status.get(key), now, "StationUnavailable"
-                    )
-                    for key in ("wind_speed", "wind_direction", "wind_gust")
-                }
-            )
-        elif self.options.enable_wind:
-            current_tasks.update(
-                {
-                    "wind_speed": self.metobs.async_latest_day(
-                        PARAM_WIND_SPEED, self.options.wind_station_id
-                    ),
-                    "wind_direction": self.metobs.async_latest_day(
-                        PARAM_WIND_DIRECTION, self.options.wind_station_id
-                    ),
-                    "wind_gust": self.metobs.async_latest_day(
-                        PARAM_WIND_GUST, self.options.wind_station_id
-                    ),
-                }
-            )
+        for name, (_, parameter, station_id) in self._observation_sources().items():
+            if name in self._invalid_sources:
+                statuses[name] = self._failed_status(
+                    self._current_status.get(name), now, "StationUnavailable"
+                )
+                continue
+            current_tasks[name] = self.metobs.async_latest_day(parameter, station_id)
         names = list(current_tasks)
         results = await asyncio.gather(*current_tasks.values(), return_exceptions=True)
         current: dict[str, tuple[list[Observation], dict[str, Any]]] = {}
@@ -241,19 +230,51 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
             )
 
         self._current_status = statuses
-        if not current and names:
+        if not current and names and not self.options.enable_climate:
             raise UpdateFailed("No current SMHI source is available")
 
-        if self._history_enabled and self._history_date != target.date():
-            await self._async_load_history(target)
+        if self._history_enabled:
 
+            def publish_partial(pending: set[str], switching: set[str]) -> None:
+                snapshot = self._snapshot(current, target, now)
+                if pending - switching:
+                    snapshot.values["smhi_data_fresh"] = False
+                # Keep only the pending station's last hourly comparisons,
+                # including their original dates. Never reuse yesterday's
+                # samples to calculate today's means or hide a completed error.
+                for kind in pending & switching:
+                    for offset in self.options.comparison_years:
+                        key = f"{kind}_same_hour_{offset}_year"
+                        if self.data.values.get(key) is not None:
+                            snapshot.values[key] = self.data.values[key]
+                            snapshot.attributes[key] = self.data.attributes[key]
+                self.async_set_updated_data(snapshot)
+
+            await self._async_load_history(
+                target,
+                today,
+                publish=publish_partial if self.data is not None else None,
+            )
+        return self._snapshot(current, target, now)
+
+    def _snapshot(
+        self,
+        current: dict[str, tuple[list[Observation], dict[str, Any]]],
+        target: datetime,
+        now: datetime,
+    ) -> WeatherContextData:
+        """Combine current observations with the history already available."""
+        local_now = now.astimezone(LOCAL_TZ)
+        today = local_now.date()
         data = WeatherContextData(source_status=self.source_status, updated_at=now)
-        if "temperature" in current:
-            self._populate_temperature(data, current["temperature"][0], target, now)
-        if "wind_speed" in current:
+        if "temperature" in current or self._temperature_history:
+            self._populate_temperature(
+                data, current.get("temperature", ([], {}))[0], target, now
+            )
+        if self.options.enable_wind:
             self._populate_wind(
                 data,
-                current["wind_speed"][0],
+                current.get("wind_speed", ([], {}))[0],
                 current.get("wind_direction", ([], {}))[0],
                 current.get("wind_gust", ([], {}))[0],
                 target,
@@ -268,206 +289,361 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
             max(item.time for item in latest_current) if latest_current else None
         )
         if self.options.enable_climate:
-            self._populate_climate(data, target)
+            # At 00:xx the last complete hour is yesterday's 23:00, but the
+            # gridded normal already belongs to the new Swedish calendar day.
+            climate_target = (
+                target
+                if target.date() == today
+                else local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+            )
+            self._populate_climate(data, climate_target)
         data.values["smhi_last_historical_update"] = self._history_cached_at
-        data.values["smhi_data_fresh"] = all(
+        data.values["smhi_data_fresh"] = self._history_enabled and all(
             status.available and not status.stale
             for status in data.source_status.values()
         )
         return data
 
-    async def _async_load_history(self, target: datetime) -> None:
-        attempted_at = datetime.now(UTC)
-        if self._history_values_date != target.date():
-            # Derived samples belong to one local calendar day, unlike the full
-            # cached series. Never label yesterday's samples with today's date.
-            for name in ("temperature", "wind", "climate"):
-                self._clear_history_values(name)
-            self._history_values_date = target.date()
-        years_back = set(self.options.comparison_years) | set(range(1, 11))
-        years = {target.year - offset for offset in years_back}
-        tasks: dict[str, Any] = {}
+    async def _async_load_history(
+        self,
+        target: datetime,
+        today: date,
+        *,
+        publish: Callable[[set[str], set[str]], None] | None = None,
+    ) -> None:
+        """Refresh only missing products. Never leave fetches running on unload."""
+        days: dict[str, date] = {}
         if (
             self.options.enable_temperature
-            and "temperature" not in self._invalid_station_kinds
+            and "temperature" not in self._invalid_sources
         ):
-            tasks["temperature"] = self._async_archive(
-                f"temperature_archive_{self.options.temperature_station_id}",
-                PARAM_TEMPERATURE,
-                self.options.temperature_station_id,
-            )
-        if self.options.enable_wind and "wind" not in self._invalid_station_kinds:
-            tasks["wind"] = self._async_archive(
-                f"wind_archive_{self.options.wind_station_id}",
-                PARAM_WIND_SPEED,
-                self.options.wind_station_id,
-            )
+            days["temperature"] = target.date()
+        if self.options.enable_wind and "wind_speed" not in self._invalid_sources:
+            days["wind"] = target.date()
         if self.options.enable_climate:
-            tasks["climate"] = self._async_pthbv(target)
-        names = list(tasks)
-        results = await asyncio.gather(*tasks.values(), return_exceptions=True)
-        had_error = False
-        for name, result in zip(names, results, strict=True):
-            previous_status = self._history_status.get(name)
-            if isinstance(result, BaseException):
-                had_error = True
-                self._clear_history_values(name)
-                status = self._failed_status(previous_status, attempted_at, result)
-                self._history_status[name] = status
-                if previous_status is None or previous_status.available:
-                    _LOGGER.warning(
-                        "SMHI %s history is unavailable (%s)",
-                        name,
-                        (
-                            f"{status.error}; HTTP {status.http_status}"
-                            if status.http_status is not None
-                            else status.error
-                        ),
-                    )
+            days["climate"] = today
+            if self.options.enable_precipitation:
+                days["precipitation_history"] = today
+
+        now = datetime.now(UTC)
+        due = {}
+        switching_stations: set[str] = set()
+        for name, day in days.items():
+            retry = self._history_retries.get(name)
+            if self._history_dates.get(name) == day:
                 continue
-            try:
-                if name == "temperature":
-                    self._temperature_history = await self.hass.async_add_executor_job(
-                        partial(
-                            parse_archive_for_dates,
-                            result,
-                            month=target.month,
-                            day=target.day,
-                            years=years,
-                        )
-                    )
-                elif name == "wind":
-                    self._wind_history = await self.hass.async_add_executor_job(
-                        partial(
-                            parse_archive_for_dates,
-                            result,
-                            month=target.month,
-                            day=target.day,
-                            years=years,
-                        )
-                    )
-                elif name == "climate":
-                    climate_values = values_for_calendar_date(
-                        result, target.month, target.day, "t"
-                    )
-                    precipitation_values = values_for_calendar_date(
-                        result, target.month, target.day, "p"
-                    )
-                    self._climate_values = climate_values
-                    self._precipitation_values = precipitation_values
-            except SmhiApiError, TypeError, ValueError:
-                had_error = True
-                self._clear_history_values(name)
-                self._history_status[name] = self._failed_status(
-                    previous_status, attempted_at, "HistoryValidationError"
-                )
-                if previous_status is None or previous_status.available:
-                    _LOGGER.warning("SMHI %s history could not be validated", name)
+            if retry is not None and retry[0] == day:
+                if now < retry[2]:
+                    continue
             else:
-                succeeded_at = datetime.now(UTC)
-                self._history_status[name] = SourceStatus(
-                    available=True,
-                    last_update=succeeded_at,
-                    last_attempt=attempted_at,
-                    last_success=succeeded_at,
-                )
-                if previous_status is not None and not previous_status.available:
-                    _LOGGER.info("SMHI %s history is available again", name)
-        self._history_date = None if had_error else target.date()
-        if tasks and not had_error and not self._invalid_station_kinds:
-            self._history_cached_at = datetime.now(UTC)
+                # A stale fallback from today is still usable during its retry.
+                # Samples for yesterday must never appear under today's date.
+                previous = self._history_status.get(name)
+                if name in {"temperature", "wind"} and previous and previous.available:
+                    switching_stations.add(name)
+                self._apply_history(name, DailyHistory())
+            due[name] = day
+        if not due:
+            return
 
-    def _clear_history_values(self, name: str) -> None:
-        """Invalidate derived values, keeping the full on-disk cache untouched."""
-        if name == "temperature":
-            self._temperature_history = []
-        elif name == "wind":
-            self._wind_history = []
-        else:
-            self._climate_values = {}
-            self._precipitation_values = {}
-
-    async def _async_archive(self, key: str, parameter: int, station_id: int) -> str:
-        fresh = await self.cache.async_get(key, max_age=timedelta(days=28))
-        if fresh:
-            return fresh.payload
-        try:
-            payload = await self.metobs.async_corrected_archive(parameter, station_id)
-        except SmhiApiError:
-            stale = await self.cache.async_get(key)
-            if stale:
-                return stale.payload
-            raise
-        await self.cache.async_set(
-            key, payload, {"parameter": parameter, "station_id": station_id}
-        )
-        return payload
-
-    async def _async_pthbv(self, target: datetime) -> dict[str, Any]:
-        location_identity = (
-            f"{self.options.location.latitude:.4f}_"
-            f"{self.options.location.longitude:.4f}_"
-            f"p{int(self.options.enable_precipitation)}"
-        )
-        key = f"pthbv_daily_{location_identity}_through_{target.year - 1}"
-        fresh = await self.cache.async_get(key, max_age=timedelta(days=28))
-        if fresh:
-            try:
-                return await self.hass.async_add_executor_job(
-                    self._decode_cached_pthbv, fresh.payload, target.year - 1
-                )
-            except SmhiApiError, ValueError:
-                # A damaged or incompatible cache must not prevent a fresh fetch.
-                pass
-        try:
-            data = await self.pthbv.async_daily(
-                self.options.location,
-                1961,
-                target.year - 1,
-                precipitation=self.options.enable_precipitation,
-            )
-        except SmhiApiError:
-            stale = await self.cache.async_get(key)
-            if stale:
-                try:
-                    return await self.hass.async_add_executor_job(
-                        self._decode_cached_pthbv, stale.payload, target.year - 1
+        async with asyncio.TaskGroup() as group:
+            tasks = {
+                group.create_task(self._async_refresh_source(name, day, now)): name
+                for name, day in due.items()
+            }
+            if publish is not None:
+                # Coalesce fast cache hits. While a service is slow, publish
+                # current observations and completed sources without waiting.
+                _, pending = await asyncio.wait(tasks, timeout=1)
+                while pending:
+                    publish({tasks[task] for task in pending}, switching_stations)
+                    _, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
                     )
-                except SmhiApiError, ValueError:
-                    # Preserve the HTTP failure when the fallback is unusable.
-                    pass
-            raise
-        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        await self.cache.async_set(key, payload, {"source": "PTHBV"})
-        return data
 
-    def _decode_cached_pthbv(self, payload: str, end_year: int) -> dict[str, Any]:
-        """Require cached data to meet the same daily contract as a download."""
-        value = json.loads(payload)
-        if not isinstance(value, dict):
-            raise SmhiApiError("Cached PTHBV data is invalid")
-        return validate_daily_data(
-            value, 1961, end_year, precipitation=self.options.enable_precipitation
+        if self._invalid_sources.isdisjoint({"temperature", "wind_speed"}) and all(
+            self._history_dates.get(name) == day for name, day in days.items()
+        ):
+            self._history_cached_at = max(
+                timestamp
+                for name in days
+                if (timestamp := self._history_status[name].last_success) is not None
+            )
+
+    def _apply_history(self, name: str, samples: DailyHistory) -> None:
+        if name == "temperature":
+            self._temperature_history = samples.observations
+        elif name == "wind":
+            self._wind_history = samples.observations
+        elif name == "climate":
+            self._climate_values = samples.temperatures
+            self._precipitation_normals = samples.precipitation
+        else:
+            self._precipitation_values = samples.precipitation
+
+    async def _async_refresh_source(self, name: str, day: date, now: datetime) -> None:
+        """Keep errors, retries and original retrieval times local to one product."""
+        previous = self._history_status.get(name)
+        period: tuple[int | None, int | None] = (None, None)
+        samples = DailyHistory()
+        failure: SmhiApiError | str | None = None
+        try:
+            if name in {"temperature", "wind"}:
+                samples = await self._reader.async_archive(name, day, now)
+            else:
+                normals = name == "climate"
+                period = NORMAL_PERIOD if normals else (1961, day.year - 1)
+
+                def pending_normal(cached: DailyHistory) -> None:
+                    # Make the validated temperature visible even while the
+                    # combined temperature/rain request is still in flight.
+                    self._apply_history(name, cached)
+                    self._history_status[name] = SourceStatus(
+                        available=True,
+                        from_cache=True,
+                        stale=True,
+                        last_attempt=now,
+                        last_success=cached.retrieved_at,
+                        last_update=cached.retrieved_at,
+                        period_start=period[0],
+                        period_end=period[1],
+                    )
+
+                samples = await self._reader.async_climate(
+                    day,
+                    now,
+                    normals=normals,
+                    on_pending=pending_normal if normals else None,
+                )
+        except SmhiApiResponseError as err:
+            failure = (
+                "HistoryValidationError"
+                if name in {"temperature", "wind"} and err.http_status is None
+                else err
+            )
+        except SmhiApiError as err:
+            failure = err
+        except TypeError, ValueError:
+            failure = "HistoryValidationError"
+        except OSError:
+            failure = "HistoryCacheError"
+        else:
+            failure = samples.fallback_error
+
+        self._apply_history(name, samples)
+        if failure is not None:
+            status = self._failed_status(previous, now, failure)
+            if samples.from_cache:
+                status = replace(
+                    status,
+                    available=True,
+                    stale=True,
+                    from_cache=True,
+                    last_update=samples.retrieved_at,
+                    last_success=samples.retrieved_at,
+                )
+            self._history_dates.pop(name, None)
+            retry = self._history_retries.get(name)
+            count = min(retry[1] + 1, 5) if retry and retry[0] == day else 1
+            # First retry on the next regular refresh, then back off to six hours.
+            delay = min(
+                DEFAULT_UPDATE_INTERVAL * (2 ** (count - 1)), timedelta(hours=6)
+            )
+            self._history_retries[name] = (day, count, now + delay)
+            if previous is None or previous.error is None:
+                detail = (
+                    f"{status.error}; HTTP {status.http_status}"
+                    if status.http_status
+                    else status.error
+                )
+                _LOGGER.warning(
+                    "SMHI %s history is unavailable (%s)",
+                    name.removesuffix("_history"),
+                    detail,
+                )
+        else:
+            retrieved = samples.retrieved_at
+            status = SourceStatus(
+                available=True,
+                last_attempt=now,
+                last_update=retrieved,
+                last_success=retrieved,
+                from_cache=samples.from_cache,
+            )
+            self._history_dates[name] = day
+            self._history_retries.pop(name, None)
+            if previous is not None and previous.error is not None:
+                _LOGGER.info(
+                    "SMHI %s history is available again", name.removesuffix("_history")
+                )
+        self._history_status[name] = replace(
+            status, period_start=period[0], period_end=period[1]
         )
 
     @staticmethod
     def _target_for_year(target: datetime, year: int) -> datetime | None:
         return corresponding_hour(target, year)
 
-    def _history_metrics(
-        self, observations: list[Observation], target: datetime
-    ) -> tuple[dict[int, float | None], dict[int, float | None]]:
-        hourly: dict[int, float | None] = {}
-        daily: dict[int, float | None] = {}
-        for offset in sorted(set(self.options.comparison_years) | set(range(1, 11))):
-            historical_target = self._target_for_year(target, target.year - offset)
-            if historical_target is None:
-                hourly[offset] = None
-                daily[offset] = None
+    def _populate_comparisons(
+        self,
+        data: WeatherContextData,
+        kind: str,
+        current: list[Observation],
+        observations: list[Observation],
+        target: datetime,
+        now: datetime,
+    ) -> None:
+        """Calculate both station products over the same completed local hours."""
+        has_hours_today = target.date() == now.astimezone(LOCAL_TZ).date()
+        today_mean, count, expected = (
+            day_mean_through_hour(current, target) if has_hours_today else (None, 0, 0)
+        )
+        end = target.astimezone(UTC) + timedelta(hours=1)
+        last_used = (
+            latest(
+                item
+                for item in current
+                if item.time.astimezone(UTC) < end
+                and item.time.astimezone(LOCAL_TZ).date() == target.date()
+            )
+            if count
+            else None
+        )
+        temperature = kind == "temperature"
+        station_id = (
+            self.options.temperature_station_id
+            if temperature
+            else self.options.wind_station_id
+        )
+        station_name = (
+            self.options.temperature_station_name
+            if temperature
+            else self.options.wind_station_name
+        )
+        distance = (
+            self.options.temperature_station_distance_km
+            if temperature
+            else self.options.wind_station_distance_km
+        )
+        history = self._history_status.get(kind)
+        history_quality = "stale" if history and history.stale else "good"
+        current_status = data.source_status[
+            "temperature" if temperature else "wind_speed"
+        ]
+        today_key = f"{kind}_today_mean"
+        data.values[today_key] = today_mean
+        data.attributes[today_key] = self._common_attributes(
+            station_id,
+            target,
+            count,
+            station_name=station_name,
+            station_distance_km=distance,
+            data_quality="partial"
+            if today_mean is None
+            else "stale"
+            if current_status.stale
+            else "good",
+            last_source_update=last_used.time if last_used else None,
+        )
+        data.attributes[today_key]["expected_hours"] = expected
+
+        def historical_attributes(
+            value: float | None, period: str, samples: int, when: datetime | None
+        ) -> dict[str, Any]:
+            return self._common_attributes(
+                station_id,
+                when,
+                samples,
+                station_name=station_name,
+                station_distance_km=distance,
+                comparison_period=period,
+                data_quality=history_quality if value is not None else "unavailable",
+                last_source_update=history.last_update if history else None,
+            )
+
+        daily: dict[int, float] = {}
+        offsets = sorted(set(self.options.comparison_years) | set(range(1, 11)))
+        for offset in offsets:
+            year = target.year - offset
+            when = self._target_for_year(target, year)
+            day, hours, _ = (
+                day_mean_through_hour(observations, when)
+                if when is not None and has_hours_today
+                else (None, 0, 0)
+            )
+            if day is not None:
+                daily[year] = day
+            if offset not in self.options.comparison_years:
                 continue
-            hourly[offset] = hourly_mean(observations, historical_target)
-            daily[offset] = day_mean_through_hour(observations, historical_target)[0]
-        return hourly, daily
+            hour = hourly_mean(observations, when) if when is not None else None
+            for metric, value, samples in (
+                ("same_hour", hour, int(hour is not None)),
+                ("today_mean", day, hours),
+            ):
+                key = f"{kind}_{metric}_{offset}_year"
+                data.values[key] = value
+                data.attributes[key] = historical_attributes(
+                    value, f"{offset} year", samples, when
+                )
+                data.attributes[key]["comparison_time"] = target
+
+        ten_years = sorted(year for year in daily if year >= target.year - 10)
+        ten_mean, _ = mean_with_minimum(
+            (daily[year] for year in ten_years), MIN_TEN_YEAR_SAMPLES
+        )
+        years = sorted(daily)
+        samples_all = list(daily.values())
+        period = f"{target.year - 10}-{target.year - 1}"
+        period += "".join(
+            f", {target.year - offset}" for offset in offsets if offset > 10
+        )
+
+        def publish(
+            metric: str,
+            value: float | None,
+            sample_years: list[int],
+            comparison_period: str,
+            *,
+            uses_today: bool = False,
+        ) -> None:
+            key = f"{kind}_{metric}"
+            data.values[key] = value
+            attrs = historical_attributes(
+                value, comparison_period, len(sample_years), target
+            )
+            attrs["sample_years"] = sample_years
+            if uses_today:
+                self._add_current_context(attrs, data.attributes[today_key])
+            data.attributes[key] = attrs
+
+        publish("10_year_mean", ten_mean, ten_years, "10 years")
+        publish(
+            "deviation_10_year",
+            subtract(today_mean, ten_mean),
+            ten_years,
+            "10 years",
+            uses_today=True,
+        )
+        publish(
+            "historical_percentile",
+            percentile_rank(
+                today_mean, samples_all, minimum_samples=MIN_TEN_YEAR_SAMPLES
+            ),
+            years,
+            period,
+            uses_today=True,
+        )
+        if temperature:
+            publish("historical_max", max(samples_all, default=None), years, period)
+            publish("historical_min", min(samples_all, default=None), years, period)
+
+    @staticmethod
+    def _add_current_context(attrs: dict[str, Any], today: dict[str, Any]) -> None:
+        """Keep both original retrieval time and the last contributing observation."""
+        attrs["current_sample_count"] = today.get("sample_count", 0)
+        attrs["current_observation_time"] = today.get("last_source_update")
+        if today.get("data_quality") == "stale" and attrs["data_quality"] == "good":
+            attrs["data_quality"] = "stale"
 
     def _common_attributes(
         self,
@@ -493,7 +669,7 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
             "sample_count": sample_count,
             "data_quality": data_quality,
             "quality_flag": quality_flag,
-            "last_source_update": last_source_update or observation_time,
+            "last_source_update": last_source_update,
             "attribution": ATTRIBUTION,
         }
         return {key: value for key, value in attributes.items() if value is not None}
@@ -506,79 +682,24 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         now: datetime,
     ) -> None:
         current_latest = latest(current)
-        today_mean, today_count, _ = day_mean_through_hour(current, target)
-        historical_hour, historical_day = self._history_metrics(
-            self._temperature_history, target
-        )
-        ten_mean, ten_count = mean_with_minimum(
-            (historical_day[offset] for offset in range(1, 11)),
-            MIN_TEN_YEAR_SAMPLES,
-        )
-        historical_samples = [
-            value for value in historical_day.values() if value is not None
-        ]
-        data.values.update(
-            {
-                "temperature_now": current_latest.value if current_latest else None,
-                "temperature_today_mean": today_mean,
-                "temperature_10_year_mean": ten_mean,
-                "temperature_deviation_10_year": subtract(today_mean, ten_mean),
-                "temperature_historical_percentile": percentile_rank(
-                    today_mean,
-                    historical_samples,
-                    minimum_samples=MIN_TEN_YEAR_SAMPLES,
-                ),
-                "temperature_historical_max": max(historical_samples, default=None),
-                "temperature_historical_min": min(historical_samples, default=None),
-            }
+        data.values["temperature_now"] = (
+            current_latest.value if current_latest else None
         )
         station_id = self.options.temperature_station_id
-        for offset in self.options.comparison_years:
-            hour_key = f"temperature_same_hour_{offset}_year"
-            day_key = f"temperature_today_mean_{offset}_year"
-            data.values[hour_key] = historical_hour.get(offset)
-            data.values[day_key] = historical_day.get(offset)
-            for key in (hour_key, day_key):
-                value = data.values[key]
-                data.attributes[key] = self._common_attributes(
-                    station_id,
-                    target,
-                    1 if value is not None else 0,
-                    station_name=self.options.temperature_station_name,
-                    station_distance_km=self.options.temperature_station_distance_km,
-                    comparison_period=f"{offset} year",
-                    data_quality="good" if value is not None else "unavailable",
-                    last_source_update=self._history_cached_at,
-                )
         data.attributes["temperature_now"] = self._common_attributes(
             station_id,
             current_latest.time if current_latest else None,
             station_name=self.options.temperature_station_name,
             station_distance_km=self.options.temperature_station_distance_km,
             data_quality=(
-                "stale"
-                if current_latest and now - current_latest.time > STALE_AFTER
+                "unavailable"
+                if current_latest is None
+                else "stale"
+                if now - current_latest.time > STALE_AFTER
                 else "good"
             ),
             quality_flag=current_latest.quality if current_latest else None,
-        )
-        data.attributes["temperature_today_mean"] = self._common_attributes(
-            station_id,
-            target,
-            today_count,
-            station_name=self.options.temperature_station_name,
-            station_distance_km=self.options.temperature_station_distance_km,
-            data_quality="good" if today_mean is not None else "partial",
-        )
-        data.attributes["temperature_10_year_mean"] = self._common_attributes(
-            station_id,
-            target,
-            ten_count,
-            station_name=self.options.temperature_station_name,
-            station_distance_km=self.options.temperature_station_distance_km,
-            comparison_period="10 years",
-            data_quality="good" if ten_mean is not None else "partial",
-            last_source_update=self._history_cached_at,
+            last_source_update=current_latest.time if current_latest else None,
         )
         data.source_status.setdefault(
             "temperature",
@@ -587,6 +708,10 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
                 stale=current_latest is None or now - current_latest.time > STALE_AFTER,
                 last_update=current_latest.time if current_latest else None,
             ),
+        )
+
+        self._populate_comparisons(
+            data, "temperature", current, self._temperature_history, target, now
         )
 
     def _populate_climate(self, data: WeatherContextData, target: datetime) -> None:
@@ -607,27 +732,50 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         data.values["temperature_climate_anomaly"] = subtract(
             comparable_temperature, climate_normal
         )
-        data.attributes["temperature_climate_normal"] = self._common_attributes(
-            None, target, climate_count, "PTHBV"
-        )
-        data.attributes["temperature_climate_anomaly"] = self._common_attributes(
-            None, target, climate_count, "MetObs and PTHBV"
-        )
+        status = self._history_status.get("climate")
+        cached_at = status.last_update if status else None
+        quality = "stale" if status and status.stale else "good"
+        for key, source in (
+            ("temperature_climate_normal", "PTHBV"),
+            ("temperature_climate_anomaly", "MetObs and PTHBV"),
+        ):
+            data.attributes[key] = self._common_attributes(
+                None,
+                target,
+                climate_count,
+                source,
+                data_quality=quality if data.values[key] is not None else "unavailable",
+                comparison_period="1991-2020",
+                last_source_update=cached_at,
+            )
+        anomaly = data.attributes["temperature_climate_anomaly"]
+        today = data.attributes.get("temperature_today_mean", {})
+        for attribute in ("station_id", "station_name", "station_distance_km"):
+            if attribute in today:
+                anomaly[attribute] = today[attribute]
+        self._add_current_context(anomaly, today)
         if not self.options.enable_precipitation:
             return
-        normal_values = [
-            value
-            for year, value in self._precipitation_values.items()
-            if 1991 <= year <= 2020
-        ]
+        history = self._history_status.get("precipitation_history")
+        reference = self._precipitation_normals
+        # The annual precipitation series also contains the full normal period.
+        if self._precipitation_values and (
+            not reference or (status and status.stale and history and not history.stale)
+        ):
+            reference = self._precipitation_values
+            quality = "stale" if history and history.stale else "good"
+            cached_at = history.last_update if history else None
         normal, normal_count = mean_with_minimum(
-            normal_values, MIN_CLIMATE_NORMAL_SAMPLES
+            (value for year, value in reference.items() if 1991 <= year <= 2020),
+            MIN_CLIMATE_NORMAL_SAMPLES,
         )
-        recent_values = [
-            self._precipitation_values.get(target.year - offset)
-            for offset in range(1, 11)
-        ]
-        recent, recent_count = mean_with_minimum(recent_values, MIN_TEN_YEAR_SAMPLES)
+        recent, recent_count = mean_with_minimum(
+            (
+                self._precipitation_values.get(target.year - offset)
+                for offset in range(1, 11)
+            ),
+            MIN_TEN_YEAR_SAMPLES,
+        )
         all_values = list(self._precipitation_values.values())
         data.values.update(
             {
@@ -637,11 +785,38 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
             }
         )
         data.attributes["precipitation_climate_normal"] = self._common_attributes(
-            None, target, normal_count, "PTHBV"
+            None,
+            target,
+            normal_count,
+            "PTHBV",
+            data_quality=quality if normal is not None else "unavailable",
+            comparison_period="1991-2020",
+            last_source_update=cached_at,
         )
-        data.attributes["precipitation_10_year_mean"] = self._common_attributes(
-            None, target, recent_count, "PTHBV"
-        )
+        history_quality = "stale" if history and history.stale else "good"
+        for key, count, period in (
+            (
+                "precipitation_10_year_mean",
+                recent_count,
+                f"{target.year - 10}-{target.year - 1}",
+            ),
+            (
+                "precipitation_historical_max",
+                len(all_values),
+                f"1961-{target.year - 1}",
+            ),
+        ):
+            data.attributes[key] = self._common_attributes(
+                None,
+                target,
+                count,
+                "PTHBV",
+                comparison_period=period,
+                data_quality=history_quality
+                if data.values[key] is not None
+                else "unavailable",
+                last_source_update=history.last_update if history else None,
+            )
 
     def _populate_wind(
         self,
@@ -655,104 +830,44 @@ class SmhiWeatherContextCoordinator(DataUpdateCoordinator[WeatherContextData]):
         speed_latest = latest(speed)
         direction_latest = latest(direction)
         gust_latest = latest(gust)
-        today_mean, today_count, _ = day_mean_through_hour(speed, target)
-        historical_hour, historical_day = self._history_metrics(
-            self._wind_history, target
-        )
-        ten_mean, ten_count = mean_with_minimum(
-            (historical_day[offset] for offset in range(1, 11)),
-            MIN_TEN_YEAR_SAMPLES,
-        )
-        historical_samples = [
-            value for value in historical_day.values() if value is not None
-        ]
         degrees = direction_latest.value if direction_latest else None
         data.values.update(
             {
                 "wind_speed_now": speed_latest.value if speed_latest else None,
-                "wind_direction_degrees": degrees,
+                # SMHI uses 0 for calm or variable wind. Exclude it from angles.
+                "wind_direction_degrees": None if degrees == 0 else degrees,
                 "wind_direction": compass_direction(degrees),
                 "wind_gust": gust_latest.value if gust_latest else None,
-                "wind_today_mean": today_mean,
-                "wind_10_year_mean": ten_mean,
-                "wind_deviation_10_year": subtract(today_mean, ten_mean),
-                "wind_historical_percentile": percentile_rank(
-                    today_mean,
-                    historical_samples,
-                    minimum_samples=MIN_TEN_YEAR_SAMPLES,
-                ),
             }
         )
         station_id = self.options.wind_station_id
-        for offset in self.options.comparison_years:
-            hour_key = f"wind_same_hour_{offset}_year"
-            day_key = f"wind_today_mean_{offset}_year"
-            data.values[hour_key] = historical_hour.get(offset)
-            data.values[day_key] = historical_day.get(offset)
-            for key in (hour_key, day_key):
-                value = data.values[key]
-                data.attributes[key] = self._common_attributes(
-                    station_id,
-                    target,
-                    1 if value is not None else 0,
-                    station_name=self.options.wind_station_name,
-                    station_distance_km=self.options.wind_station_distance_km,
-                    comparison_period=f"{offset} year",
-                    data_quality="good" if value is not None else "unavailable",
-                    last_source_update=self._history_cached_at,
-                )
-        data.attributes["wind_speed_now"] = self._common_attributes(
-            station_id,
-            speed_latest.time if speed_latest else None,
-            station_name=self.options.wind_station_name,
-            station_distance_km=self.options.wind_station_distance_km,
-            data_quality=(
-                "stale"
-                if speed_latest and now - speed_latest.time > STALE_AFTER
-                else "good"
-            ),
-            quality_flag=speed_latest.quality if speed_latest else None,
-        )
-        data.attributes["wind_direction"] = self._common_attributes(
-            station_id,
-            direction_latest.time if direction_latest else None,
-            station_name=self.options.wind_station_name,
-            station_distance_km=self.options.wind_station_distance_km,
-            quality_flag=direction_latest.quality if direction_latest else None,
-        )
+        for key, source, item in (
+            ("wind_speed_now", "wind_speed", speed_latest),
+            ("wind_direction", "wind_direction", direction_latest),
+            ("wind_gust", "wind_gust", gust_latest),
+        ):
+            status = data.source_status.setdefault(
+                source,
+                SourceStatus(
+                    available=item is not None,
+                    stale=item is None or now - item.time > STALE_AFTER,
+                    last_update=item.time if item else None,
+                ),
+            )
+            data.attributes[key] = self._common_attributes(
+                station_id,
+                item.time if item else None,
+                station_name=self.options.wind_station_name,
+                station_distance_km=self.options.wind_station_distance_km,
+                data_quality=(
+                    "unavailable" if not item else "stale" if status.stale else "good"
+                ),
+                quality_flag=item.quality if item else None,
+                last_source_update=item.time if item else None,
+            )
         data.attributes["wind_direction_degrees"] = dict(
             data.attributes["wind_direction"]
         )
-        data.attributes["wind_gust"] = self._common_attributes(
-            station_id,
-            gust_latest.time if gust_latest else None,
-            station_name=self.options.wind_station_name,
-            station_distance_km=self.options.wind_station_distance_km,
-            quality_flag=gust_latest.quality if gust_latest else None,
-        )
-        data.attributes["wind_today_mean"] = self._common_attributes(
-            station_id,
-            target,
-            today_count,
-            station_name=self.options.wind_station_name,
-            station_distance_km=self.options.wind_station_distance_km,
-            data_quality="good" if today_mean is not None else "partial",
-        )
-        data.attributes["wind_10_year_mean"] = self._common_attributes(
-            station_id,
-            target,
-            ten_count,
-            station_name=self.options.wind_station_name,
-            station_distance_km=self.options.wind_station_distance_km,
-            comparison_period="10 years",
-            data_quality="good" if ten_mean is not None else "partial",
-            last_source_update=self._history_cached_at,
-        )
-        data.source_status.setdefault(
-            "wind_speed",
-            SourceStatus(
-                available=speed_latest is not None,
-                stale=speed_latest is None or now - speed_latest.time > STALE_AFTER,
-                last_update=speed_latest.time if speed_latest else None,
-            ),
-        )
+        if degrees == 0:
+            data.attributes["wind_direction_degrees"]["data_quality"] = "unavailable"
+        self._populate_comparisons(data, "wind", speed, self._wind_history, target, now)

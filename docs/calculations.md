@@ -1,9 +1,5 @@
 # Beräkningar
 
-## Metodstatus
-
-Beräkningsfunktionerna är implementerade som rena Python-funktioner och det finns riktade tester för centrala tids- och statistikfall. En full godkänd test-/coveragekörning finns ännu inte. Definitionerna nedan beskriver aktuell kod och markerar kända integrationsgap.
-
 ## Tidsmodell
 
 Alla observationstider lagras och jämförs som timezone-aware UTC. Lokal kalenderlogik använder uttryckligen `Europe/Stockholm`.
@@ -16,6 +12,12 @@ Den “senast avslutade lokala timmen” tas fram genom att:
 4. konvertera resultatet till `Europe/Stockholm`.
 
 Det undviker att skapa lokala tider som inte finns och bevarar ordningen mellan höstens två upprepade timmar.
+
+Arkivläsaren räknar om svensk midnatt och nästa svenska midnatt till UTC för varje jämförelseår. Den tar med den första tidpunkten och utesluter den andra. Den 1 januari börjar därför redan kl. 23 UTC den 31 december. Ett sommardygn börjar kl. 22 UTC föregående dag.
+
+### Vid midnatt
+
+Vid den första uppdateringen efter svensk midnatt byter klimatnormalen datum. Fram till kl. 01 saknas en avslutad timme för den nya dagen. Dagens medel, historiska dagsjämförelser och avvikelser är då otillgängliga. Jämförelsen för samma timme gäller fortfarande föregående dags kl. 23, även vid årsskiftet. Vid första uppdateringen från kl. 01 kan dagens medel börja med timmen kl. 00–01.
 
 ## Samma timme tidigare år
 
@@ -111,7 +113,7 @@ Minst sju giltiga årsmedel krävs. Med sex eller färre blir värdet unavailabl
 deviation = dagens medel hittills - tioårsmedel
 ```
 
-Aktuell implementation avrundar flera presenterade medel och avvikelser till två decimaler.
+Medel och avvikelser avrundas till två decimaler. Både temperaturens tioårsavvikelse och klimatanomalin är temperaturskillnader. Home Assistant använder `temperature_delta` och multiplicerar med 1,8 vid visning i °F. Skillnaden −2 °C blir −3,6 °F och noll förblir noll.
 
 ## Klimatnormal 1991–2020
 
@@ -123,6 +125,8 @@ climate_normal = medel(PTHBV-värden 1991..2020 för samma månad/dag)
 
 Minst 24 giltiga år krävs. `sample_count` visar hur många år som användes.
 
+Normalen beräknas för det svenska kalenderdatumet utifrån den fasta perioden 1991–2020. En komplett äldre serie som redan innehåller perioden kan ge samma underlag även efter årsskiftet. Endast referensåren räknas. Ett byte av kalenderår gör i sig inte en giltig normal inaktuell. Om en ny hämtning misslyckas och en äldre kopia än 28 dagar används får värdet `data_quality=stale`. `last_source_update` visar underlagets ursprungliga hämtningstid.
+
 Temperaturens klimatanomali i aktuell kod är:
 
 ```text
@@ -133,7 +137,9 @@ Detta är ett klimatperspektiv, inte en metodhomogen observationsavvikelse. MetO
 
 ## Nederbörd
 
-PTHBV kan hämta både temperatur (`t`) och nederbörd (`p`). Den fasta klimatnormalen använder 1991–2020 och minst 24 giltiga år. Aktuell kod kan också beräkna ett tioårsmedel för PTHBV-nederbörd och historiskt maximum från hämtad serie.
+Med nederbörd aktiverad hämtas temperatur och nederbörd för 1991–2020 tillsammans. En separat nederbördsserie täcker 1961 till och med föregående år. Den ger tioårsmedel och historiskt maximum. Båda värdena väntar om senaste årsserien saknas. Om just normalserien fallerar kan den långa serien också ge nederbördsnormalen för 1991–2020. Kravet på minst 24 giltiga år är oförändrat.
+
+Vid byte av nederbördsinställning kan ett komplett underlag för temperatur 1991–2020 från samma plats återanvändas. När nederbörd slås på visas den tidigare temperaturnormalen med ursprunglig hämtningstid och `data_quality=stale` medan den kombinerade serien hämtas och vid avbrott. Den kan aldrig ge ett nederbördsvärde. När nederbörd stängs av kan temperaturdelen av den kombinerade serien användas utan ett nytt nätanrop om underlaget fortfarande är aktuellt.
 
 PTHBV-svaret saknar kvalitets- och preliminärmarkering. Färska dygn får därför inte beskrivas som slutligt kvalitetskontrollerade observationer. PTHBV används inte som källa för aktuell temperatur.
 
@@ -153,7 +159,7 @@ lika = 2
 percentil = 100 × (1 + 0,5 × 2) / 4 = 50
 ```
 
-Om alla värden är lika blir percentilen 50. Minst sju giltiga historiska dagsmedel krävs i coordinatorns temperatur- och vindberäkningar. Aktuell implementation bygger percentilens provmängd från offset 1–10 plus eventuella ytterligare valda jämförelseår; exakt produktscope för extra år bör låsas i QA-grinden.
+Om alla värden är lika blir percentilen 50. Minst sju giltiga historiska dagsmedel krävs i coordinatorns temperatur- och vindberäkningar. Percentiler och temperaturens historiska maximum och minimum använder samma urval. De tio föregående åren ingår alltid. Valen 20 och 30 år lägger vardera till ett enskilt års värde om det är giltigt. För 2026 med båda valen kan alltså 2016–2025, 2006 och 1996 ingå. Varje år räknas en gång. Attributet `sample_years` visar vilka år som bidrar. Tioårsmedlet påverkas aldrig av de extra åren. Nederbördens maximum beräknas för sin egen period från 1961.
 
 ## Vind
 
@@ -165,7 +171,7 @@ Om alla värden är lika blir percentilen 50. Minst sju giltiga historiska dagsm
 
 ### Kompassriktning
 
-Grader mappas till 16 svenska sektorer:
+Enligt [SMHI](https://www.smhi.se/kunskapsbanken/meteorologi/vind/hur-mats-vind) betyder 0° vindstilla eller växlande vind. Den observationen ger `calm_or_variable` och saknar ett användbart gradtal. Värdet 360° betyder norr. Övriga gradtal fördelas på 16 svenska sektorer.
 
 ```text
 N, NNO, NO, ONO, O, OSO, SO, SSO,
@@ -184,9 +190,9 @@ y = medel(sin(vinkel))
 medelriktning = atan2(y, x)
 ```
 
-350° och 10° ger därmed 0°, inte 180°. Exakt motsatta riktningar ger undefined när resultantvektorn är nära noll.
+350° och 10° ger norr. Beräkningsfunktionen uttrycker norr som 360° för att skilja det från SMHI:s specialvärde 0°. Exakt motsatta riktningar saknar ett definierat vektormedel.
 
-Den cirkulära funktionen och gränsfallen är testade. Version 1.0 exponerar aktuell vindriktning och historiska jämförelser för vindhastighet; historisk medelriktning är uttryckligen utanför v1-entiteternas scope.
+Home Assistant beräknar cirkulär statistik för den aktuella vindriktningen med `measurement_angle`. Historiska stationsjämförelser avser vindhastighet.
 
 ## Datakvalitet
 
@@ -214,7 +220,7 @@ Koden avrundar timmedel, dagsmedel, flerårsmedel och avvikelser till två decim
 - Tioårsmedel med sju respektive sex giltiga år.
 - Klimatnormal med 24 respektive 23 giltiga år.
 - Midrank med ties och alla värden lika.
-- 350°/10° runt norr och 0°/180° som undefined.
+- 350°/10° runt norr, 0° för vindstilla eller växlande vind och 360°/180° utan definierad medelriktning.
 - Svenska 16-sektorsgränser.
 
-Testfiler för dessa fall finns, men hela testsviten och coveragegrinden behöver köras om och godkännas efter att implementationen är stabil.
+Se [testmatrisen](testing.md) för hur testerna körs i separata Home Assistant-miljöer.

@@ -151,14 +151,19 @@ class SmhiApiClient:
         raise SmhiApiResponseError("Too many SMHI redirects")
 
     @staticmethod
-    async def _read_bounded(response: ClientResponse, max_bytes: int) -> bytes:
+    async def _read_bounded(response: ClientResponse, max_bytes: int) -> bytearray:
         payload = bytearray()
-        async for chunk in response.content.iter_chunked(64 * 1024):
-            payload.extend(chunk)
-            if len(payload) > max_bytes:
-                response.release()
-                raise SmhiApiResponseError("SMHI response exceeds size limit")
-        return bytes(payload)
+        try:
+            async for chunk in response.content.iter_chunked(64 * 1024):
+                if len(payload) + len(chunk) > max_bytes:
+                    raise SmhiApiResponseError("SMHI response exceeds size limit")
+                payload.extend(chunk)
+        except (TimeoutError, ClientError) as err:
+            raise SmhiApiConnectionError("SMHI download was interrupted") from err
+        finally:
+            # Also release a partially consumed response on entry unload.
+            response.release()
+        return payload
 
     async def async_get_json(self, url: str) -> dict[str, Any]:
         """Return one bounded JSON object."""
@@ -167,14 +172,10 @@ class SmhiApiClient:
         if "json" not in content_type:
             response.release()
             raise SmhiApiResponseError("SMHI returned an unexpected content type")
+        payload = await self._read_bounded(response, MAX_JSON_BYTES)
         try:
-            payload = await self._read_bounded(response, MAX_JSON_BYTES)
-        except (TimeoutError, ClientError) as err:
-            response.release()
-            raise SmhiApiConnectionError("SMHI download was interrupted") from err
-        try:
-            data = json.loads(payload)
-        except (UnicodeDecodeError, json.JSONDecodeError) as err:
+            data = await asyncio.to_thread(json.loads, payload)
+        except ValueError as err:
             raise SmhiApiResponseError("SMHI returned invalid JSON") from err
         if not isinstance(data, dict):
             raise SmhiApiResponseError("SMHI JSON root is not an object")
@@ -187,13 +188,9 @@ class SmhiApiClient:
         if not any(value in content_type for value in ("text/", "csv")):
             response.release()
             raise SmhiApiResponseError("SMHI returned an unexpected content type")
+        payload = await self._read_bounded(response, MAX_ARCHIVE_BYTES)
         try:
-            payload = await self._read_bounded(response, MAX_ARCHIVE_BYTES)
-        except (TimeoutError, ClientError) as err:
-            response.release()
-            raise SmhiApiConnectionError("SMHI download was interrupted") from err
-        try:
-            return payload.decode("utf-8-sig")
+            return await asyncio.to_thread(payload.decode, "utf-8-sig")
         except UnicodeDecodeError as err:
             raise SmhiApiResponseError("SMHI returned invalid UTF-8") from err
 

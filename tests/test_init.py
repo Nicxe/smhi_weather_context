@@ -68,6 +68,7 @@ async def test_setup_entry_constructs_runtime_and_forwards_platforms() -> None:
     cache = object()
 
     with (
+        patch.object(integration, "async_prune_station_issues") as prune,
         patch.object(integration, "async_get_clientsession", return_value="session"),
         patch.object(integration, "SmhiApiClient", return_value=api),
         patch.object(integration, "MetObsClient", return_value=metobs),
@@ -80,6 +81,7 @@ async def test_setup_entry_constructs_runtime_and_forwards_platforms() -> None:
         assert await integration.async_setup_entry(hass, entry)
 
     coordinator.async_config_entry_first_refresh.assert_awaited_once_with()
+    prune.assert_called_once_with(hass, entry.entry_id, entry.runtime_data.options)
     coordinator.enable_history.assert_called_once_with()
     entry.async_create_background_task.assert_called_once()
     hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
@@ -113,9 +115,13 @@ async def test_remove_entry_deletes_only_its_private_cache() -> None:
     hass = SimpleNamespace()
     cache = SimpleNamespace(async_remove=AsyncMock())
 
-    with patch.object(integration, "SourceCache", return_value=cache) as cache_class:
+    with (
+        patch.object(integration, "SourceCache", return_value=cache) as cache_class,
+        patch.object(integration, "async_prune_station_issues") as prune,
+    ):
         await integration.async_remove_entry(hass, entry)
 
+    prune.assert_called_once_with(hass, entry.entry_id)
     cache_class.assert_called_once_with(hass, "entry-init-qa")
     cache.async_remove.assert_awaited_once_with()
 

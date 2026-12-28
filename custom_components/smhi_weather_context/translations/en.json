@@ -42,7 +42,7 @@
           "comparison_years": "Historical comparison years"
         },
         "data_description": {
-          "comparison_years": "Select one or more offsets from 1 to 30 years."
+          "comparison_years": "Choose at least one year. Percentiles and temperature extremes use means for the same date through the same hour over the past 10 years. Selecting 20 or 30 adds one value per selected year when available."
         }
       },
       "stations": {
@@ -115,13 +115,18 @@
           "enable_wind": "Enable current and historical wind entities.",
           "enable_climate": "Enable PTHBV climate context entities.",
           "enable_precipitation": "Include precipitation from PTHBV climate grid data.",
-          "comparison_years": "Choose which previous years are exposed as comparison entities."
+          "comparison_years": "Choose at least one year. Percentiles and temperature extremes use means for the same date through the same hour over the past 10 years. Selecting 20 or 30 adds one value per selected year when available."
         }
       }
     },
     "error": {
+      "cannot_connect": "Could not connect to SMHI. Check the network connection and try again.",
+      "invalid_response": "SMHI returned an unexpected response. Try again later.",
+      "select_feature": "Select at least one of temperature, wind, or climate context.",
       "precipitation_requires_climate": "Precipitation context requires climate context.",
-      "reconfigure_required": "Reconfigure the integration to select a compatible station before enabling this data product."
+      "select_comparison": "Select at least one historical comparison year.",
+      "reconfigure_required": "Choose Reconfigure from the location's menu to select a station for the new data source.",
+      "reconfigure_history": "At least one station lacks sufficient history. Choose a shorter interval or select Reconfigure from the location's menu to choose comparison years and stations again."
     }
   },
   "entity": {
@@ -172,7 +177,10 @@
         "name": "Current wind speed"
       },
       "wind_direction": {
-        "name": "Wind direction"
+        "name": "Wind direction",
+        "state": {
+          "calm_or_variable": "Calm or variable"
+        }
       },
       "wind_direction_degrees": {
         "name": "Wind direction in degrees"
@@ -212,9 +220,13 @@
     }
   },
   "issues": {
-    "station_unavailable": {
-      "title": "Selected SMHI station is unavailable",
-      "description": "SMHI station {station_id} for data type {kind} is no longer compatible. Open the integration's configuration and select another compatible station. The integration will not change stations automatically."
+    "temperature_station_unavailable": {
+      "title": "Select another temperature station",
+      "description": "SMHI station {station_id} no longer provides the required temperature data. Choose Reconfigure from the location's menu and select another temperature station."
+    },
+    "wind_station_unavailable": {
+      "title": "Select another wind station",
+      "description": "SMHI station {station_id} no longer provides all required wind data. Choose Reconfigure from the location's menu and select another wind station."
     }
   }
 }

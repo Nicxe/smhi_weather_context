@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
-from typing import Any
+from datetime import datetime
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from homeassistant import config_entries
@@ -17,9 +17,10 @@ from homeassistant.const import CONF_LATITUDE, CONF_LONGITUDE
 from homeassistant.core import callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
-import voluptuous as vol
 
+from . import options_from_entry
 from .api import SmhiApiClient, SmhiApiConnectionError, SmhiApiError, SmhiCoverageError
+from .calculations import LOCAL_TZ
 from .const import (
     CONF_COMPARISON_YEARS,
     CONF_ENABLE_CLIMATE,
@@ -45,6 +46,12 @@ from .const import (
 from .metobs import MetObsClient
 from .models import Location, Station
 from .pthbv import PthbvClient
+
+if TYPE_CHECKING:
+    # Current Core maps voluptuous to Probatio at startup. Older Core uses voluptuous.
+    import probatio as vol
+else:
+    import voluptuous as vol
 
 COMPARISON_YEAR_OPTIONS = {str(year): str(year) for year in (1, 2, 3, 5, 10, 20, 30)}
 
@@ -86,6 +93,52 @@ def _comparison_schema(defaults: list[int] | tuple[int, ...]) -> vol.Schema:
             ): cv.multi_select(COMPARISON_YEAR_OPTIONS)
         }
     )
+
+
+def _feature_errors(values: dict[str, Any]) -> dict[str, str]:
+    """Apply the same product rules to setup, reconfiguration and options."""
+    if not any(
+        values[key]
+        for key in (CONF_ENABLE_TEMPERATURE, CONF_ENABLE_WIND, CONF_ENABLE_CLIMATE)
+    ):
+        return {"base": "select_feature"}
+    if values[CONF_ENABLE_PRECIPITATION] and not values[CONF_ENABLE_CLIMATE]:
+        return {CONF_ENABLE_PRECIPITATION: "precipitation_requires_climate"}
+    return {}
+
+
+async def _async_station_candidates(
+    api: SmhiApiClient,
+    location: Location,
+    years: int,
+    *,
+    temperature: bool,
+    wind: bool,
+) -> tuple[list[Station], list[Station]]:
+    """Use one coverage rule when selecting stations or extending comparisons."""
+    oldest_year = datetime.now(LOCAL_TZ).year - max(years, 10)
+    metobs = MetObsClient(api)
+    parameters = [PARAM_TEMPERATURE] if temperature else []
+    if wind:
+        parameters.extend((PARAM_WIND_SPEED, PARAM_WIND_DIRECTION, PARAM_WIND_GUST))
+    results = await asyncio.gather(
+        *(
+            metobs.async_stations(parameter, location, oldest_year)
+            for parameter in parameters
+        )
+    )
+    stations = dict(zip(parameters, results, strict=True))
+    compatible_wind: list[Station] = []
+    if wind:
+        compatible = {
+            station.station_id for station in stations[PARAM_WIND_DIRECTION]
+        } & {station.station_id for station in stations[PARAM_WIND_GUST]}
+        compatible_wind = [
+            station
+            for station in stations[PARAM_WIND_SPEED]
+            if station.station_id in compatible
+        ]
+    return stations.get(PARAM_TEMPERATURE, []), compatible_wind
 
 
 class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -181,29 +234,11 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Select data products."""
         if user_input is not None:
-            if not any(
-                user_input[key]
-                for key in (
-                    CONF_ENABLE_TEMPERATURE,
-                    CONF_ENABLE_WIND,
-                    CONF_ENABLE_CLIMATE,
-                )
-            ):
+            if errors := _feature_errors(user_input):
                 return self.async_show_form(
                     step_id="content",
                     data_schema=_feature_schema(user_input),
-                    errors={"base": "select_feature"},
-                )
-            if (
-                user_input[CONF_ENABLE_PRECIPITATION]
-                and not user_input[CONF_ENABLE_CLIMATE]
-            ):
-                return self.async_show_form(
-                    step_id="content",
-                    data_schema=_feature_schema(user_input),
-                    errors={
-                        CONF_ENABLE_PRECIPITATION: "precipitation_requires_climate"
-                    },
+                    errors=errors,
                 )
             self._options.update(user_input)
             return await self.async_step_comparisons()
@@ -246,40 +281,19 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             self._data[CONF_LATITUDE],
             self._data[CONF_LONGITUDE],
         )
-        oldest_year = datetime.now(UTC).year - max(
-            max(self._options[CONF_COMPARISON_YEARS]), 10
-        )
         api = SmhiApiClient(async_get_clientsession(self.hass))
-        metobs = MetObsClient(api)
-        tasks: list[Any] = []
-        if self._options[CONF_ENABLE_TEMPERATURE]:
-            tasks.append(
-                metobs.async_stations(PARAM_TEMPERATURE, location, oldest_year)
-            )
-        if self._options[CONF_ENABLE_WIND]:
-            tasks.extend(
-                metobs.async_stations(parameter, location, oldest_year)
-                for parameter in (
-                    PARAM_WIND_SPEED,
-                    PARAM_WIND_DIRECTION,
-                    PARAM_WIND_GUST,
-                )
-            )
-        results = await asyncio.gather(*tasks)
-        index = 0
-        if self._options[CONF_ENABLE_TEMPERATURE]:
-            self._temperature_stations = results[index]
-            index += 1
-        if self._options[CONF_ENABLE_WIND]:
-            speed, direction, gust = results[index : index + 3]
-            compatible = {station.station_id for station in direction} & {
-                station.station_id for station in gust
-            }
-            self._wind_stations = [
-                station for station in speed if station.station_id in compatible
-            ]
+        (
+            self._temperature_stations,
+            self._wind_stations,
+        ) = await _async_station_candidates(
+            api,
+            location,
+            max(self._options[CONF_COMPARISON_YEARS]),
+            temperature=self._options[CONF_ENABLE_TEMPERATURE],
+            wind=self._options[CONF_ENABLE_WIND],
+        )
         if self._options[CONF_ENABLE_CLIMATE]:
-            year = datetime.now(UTC).year - 2
+            year = datetime.now(LOCAL_TZ).year - 2
             try:
                 await PthbvClient(api).async_daily(
                     location,
@@ -291,7 +305,6 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 # Optional climate history must not block working observations.
                 # Keep the option enabled; the coordinator retries after setup.
                 self._climate_deferred = True
-        self._discovery_complete = True
 
     @staticmethod
     def _station_options(stations: list[Station]) -> dict[str, str]:
@@ -309,6 +322,8 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Discover and explicitly select compatible MetObs stations."""
         errors: dict[str, str] = {}
         if not self._discovery_complete:
+            # A retry submits the previous form, before the new choices existed.
+            user_input = None
             try:
                 await self._async_discover()
             except SmhiCoverageError:
@@ -321,6 +336,11 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors.setdefault("base", "no_temperature_station")
         if self._options[CONF_ENABLE_WIND] and not self._wind_stations:
             errors.setdefault("base", "no_wind_station")
+        if errors:
+            return self.async_show_form(
+                step_id="stations", data_schema=vol.Schema({}), errors=errors
+            )
+        self._discovery_complete = True
 
         fields: dict[vol.Marker, Any] = {}
         if self._temperature_stations:
@@ -346,7 +366,7 @@ class SmhiWeatherContextConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 current = next(iter(choices))
             fields[vol.Required(CONF_WIND_STATION, default=current)] = vol.In(choices)
 
-        if user_input is not None and not errors:
+        if user_input is not None:
             try:
                 if await self._async_validate_selection(user_input):
                     self._apply_station_selection(user_input)
@@ -471,50 +491,76 @@ class SmhiOptionsFlow(OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Update optional products."""
-        if user_input is not None:
-            if not any(
-                user_input[key]
-                for key in (
-                    CONF_ENABLE_TEMPERATURE,
-                    CONF_ENABLE_WIND,
-                    CONF_ENABLE_CLIMATE,
-                )
-            ):
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=self._schema(user_input),
-                    errors={"base": "select_feature"},
-                )
-            if (
-                user_input[CONF_ENABLE_PRECIPITATION]
-                and not user_input[CONF_ENABLE_CLIMATE]
-            ):
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=self._schema(user_input),
-                    errors={
-                        CONF_ENABLE_PRECIPITATION: "precipitation_requires_climate"
-                    },
-                )
-            if (
-                user_input[CONF_ENABLE_TEMPERATURE]
-                and not self.config_entry.data.get(CONF_TEMPERATURE_STATION)
-            ) or (
-                user_input[CONF_ENABLE_WIND]
-                and not self.config_entry.data.get(CONF_WIND_STATION)
-            ):
-                return self.async_show_form(
-                    step_id="init",
-                    data_schema=self._schema(user_input),
-                    errors={"base": "reconfigure_required"},
-                )
-            user_input[CONF_COMPARISON_YEARS] = sorted(
-                {int(value) for value in user_input[CONF_COMPARISON_YEARS]}
+        if user_input is None:
+            return self.async_show_form(
+                step_id="init",
+                data_schema=self._schema(dict(self.config_entry.options)),
             )
-            return self.async_create_entry(title="", data=user_input)
-        return self.async_show_form(
-            step_id="init", data_schema=self._schema(dict(self.config_entry.options))
+        years = sorted({int(value) for value in user_input[CONF_COMPARISON_YEARS]})
+        errors = _feature_errors(user_input)
+        if not errors:
+            if not years:
+                errors[CONF_COMPARISON_YEARS] = "select_comparison"
+            elif error := await self._async_station_error(user_input, max(years)):
+                errors["base"] = error
+        if errors:
+            return self.async_show_form(
+                step_id="init", data_schema=self._schema(user_input), errors=errors
+            )
+        return self.async_create_entry(
+            title="",
+            data={
+                **self.config_entry.options,
+                **user_input,
+                CONF_COMPARISON_YEARS: years,
+            },
         )
+
+    async def _async_station_error(
+        self, values: dict[str, Any], years: int
+    ) -> str | None:
+        """Check extra coverage only when an enabled station needs more history."""
+        previous = options_from_entry(self.config_entry)
+        temperature = values[CONF_ENABLE_TEMPERATURE]
+        wind = values[CONF_ENABLE_WIND]
+        if (temperature and not previous.temperature_station_id) or (
+            wind and not previous.wind_station_id
+        ):
+            return "reconfigure_required"
+
+        # All stations are selected for at least ten years. A disabled product
+        # may have retained a station from before the interval was extended.
+        longer = years > max(previous.comparison_years, default=10)
+        check_temp = temperature and (longer or not previous.enable_temperature)
+        check_wind = wind and (longer or not previous.enable_wind)
+        if years <= 10 or not (check_temp or check_wind):
+            return None
+        try:
+            temperatures, winds = await _async_station_candidates(
+                SmhiApiClient(async_get_clientsession(self.hass)),
+                previous.location,
+                years,
+                temperature=check_temp,
+                wind=check_wind,
+            )
+        except SmhiApiConnectionError:
+            return "cannot_connect"
+        except SmhiApiError:
+            return "invalid_response"
+        if (
+            check_temp
+            and not any(
+                station.station_id == previous.temperature_station_id
+                for station in temperatures
+            )
+        ) or (
+            check_wind
+            and not any(
+                station.station_id == previous.wind_station_id for station in winds
+            )
+        ):
+            return "reconfigure_history"
+        return None
 
     @staticmethod
     def _schema(values: dict[str, Any]) -> vol.Schema:

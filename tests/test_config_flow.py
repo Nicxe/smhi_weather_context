@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
+from ha_compat import MockConfigEntry
 from homeassistant import config_entries
 from homeassistant.const import CONF_LATITUDE, CONF_LONGITUDE
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResult, FlowResultType
+from homeassistant.helpers.translation import async_get_translations
 import pytest
-from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.smhi_weather_context.api import (
     SmhiApiConnectionError,
@@ -17,6 +19,7 @@ from custom_components.smhi_weather_context.api import (
     SmhiApiUnavailableError,
     SmhiCoverageError,
 )
+from custom_components.smhi_weather_context.calculations import LOCAL_TZ
 from custom_components.smhi_weather_context.const import (
     CONF_COMPARISON_YEARS,
     CONF_ENABLE_CLIMATE,
@@ -31,6 +34,10 @@ from custom_components.smhi_weather_context.const import (
     CONF_WIND_STATION,
     CONF_WIND_STATION_NAME,
     DOMAIN,
+    PARAM_TEMPERATURE,
+    PARAM_WIND_DIRECTION,
+    PARAM_WIND_GUST,
+    PARAM_WIND_SPEED,
 )
 from custom_components.smhi_weather_context.metobs import MetObsClient
 from custom_components.smhi_weather_context.models import Station
@@ -291,6 +298,46 @@ async def test_comparisons_step_requires_at_least_one_year(
     assert result["errors"] == {CONF_COMPARISON_YEARS: "select_comparison"}
 
 
+@pytest.mark.parametrize(
+    ("language", "calm"),
+    [("en", "Calm or variable"), ("sv", "Vindstilla eller växlande")],
+)
+async def test_localized_options_issues_and_calm_wind(
+    hass: HomeAssistant, language: str, calm: str
+) -> None:
+    """Load both translations through Core, including the option errors."""
+    root = f"component.{DOMAIN}"
+    config = await async_get_translations(hass, language, "config", [DOMAIN])
+    options = await async_get_translations(hass, language, "options", [DOMAIN])
+    for error in (
+        "select_feature",
+        "select_comparison",
+        "precipitation_requires_climate",
+        "cannot_connect",
+        "invalid_response",
+    ):
+        assert (
+            options[f"{root}.options.error.{error}"]
+            == config[f"{root}.config.error.{error}"]
+        )
+    for error in ("reconfigure_required", "reconfigure_history"):
+        assert options[f"{root}.options.error.{error}"]
+    for field in (
+        config[f"{root}.config.step.comparisons.data_description.comparison_years"],
+        options[f"{root}.options.step.init.data_description.comparison_years"],
+    ):
+        assert all(year in field for year in ("10", "20", "30"))
+    issues = await async_get_translations(hass, language, "issues", [DOMAIN])
+    for kind in ("wind", "temperature"):
+        description = issues[f"{root}.issues.{kind}_station_unavailable.description"]
+        assert "{station_id}" in description
+        assert "{kind}" not in description
+    entities = await async_get_translations(hass, language, "entity", [DOMAIN])
+    assert (
+        entities[f"{root}.entity.sensor.wind_direction.state.calm_or_variable"] == calm
+    )
+
+
 async def test_duplicate_location_aborts_at_confirmation(
     hass: HomeAssistant,
     smhi_config_entry: MockConfigEntry,
@@ -345,6 +392,53 @@ async def test_connection_error_is_reported_without_network(
     _assert_form(result, "stations")
     assert result["errors"] == {"base": "cannot_connect"}
     metobs.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("failure", "error"),
+    [
+        (SmhiApiConnectionError(), "cannot_connect"),
+        (None, "no_temperature_station"),
+    ],
+)
+async def test_station_retry_requires_a_new_selection(
+    hass: HomeAssistant,
+    temperature_station: Station,
+    failure: Exception | None,
+    error: str,
+) -> None:
+    """Retry discovery and let the user choose from the recovered list."""
+    result, _, _ = await _submit_content_and_comparisons(
+        hass,
+        await _start_flow(hass),
+        features={**FEATURE_INPUT, CONF_ENABLE_WIND: False, CONF_ENABLE_CLIMATE: False},
+        station_result=[],
+        station_error=failure,
+    )
+    assert result["errors"] == {"base": error}
+    assert not _schema_keys(result)
+
+    with (
+        patch.object(
+            MetObsClient, "async_stations", return_value=[temperature_station]
+        ),
+        patch.object(
+            MetObsClient, "async_validate_station", AsyncMock(return_value=True)
+        ) as check,
+    ):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        _assert_form(result, "stations")
+        assert result["errors"] == {}
+        assert _schema_keys(result) == {CONF_TEMPERATURE_STATION}
+        check.assert_not_awaited()
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_TEMPERATURE_STATION: str(temperature_station.station_id)},
+        )
+        _assert_form(result, "confirm")
+        check.assert_awaited_once_with(
+            PARAM_TEMPERATURE, temperature_station.station_id
+        )
 
 
 async def test_climate_coverage_error_is_reported_without_network(
@@ -446,6 +540,118 @@ async def test_options_flow_updates_options_and_schedules_reload(
     schedule_reload.assert_awaited_once_with(smhi_config_entry.entry_id)
 
 
+async def test_options_require_comparison_and_allow_retry(
+    hass: HomeAssistant, smhi_config_entry: MockConfigEntry
+) -> None:
+    """Keep the original settings until at least one year has been selected."""
+    entry = smhi_config_entry
+    entry.add_to_hass(hass)
+    original = dict(entry.options)
+    flow = hass.config_entries.options
+    result = await flow.async_init(entry.entry_id)
+    result = await flow.async_configure(
+        result["flow_id"], {**FEATURE_INPUT, CONF_COMPARISON_YEARS: []}
+    )
+    _assert_form(result, "init")
+    assert result["errors"] == {CONF_COMPARISON_YEARS: "select_comparison"}
+    assert entry.options == original
+    with patch.object(hass.config_entries, "async_reload"):
+        result = await flow.async_configure(
+            result["flow_id"], {**FEATURE_INPUT, **COMPARISON_INPUT}
+        )
+        await hass.async_block_till_done()
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_COMPARISON_YEARS] == [1, 3, 10]
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (PARAM_TEMPERATURE, "reconfigure_history"),
+        (PARAM_WIND_SPEED, "reconfigure_history"),
+        (PARAM_WIND_DIRECTION, "reconfigure_history"),
+        (PARAM_WIND_GUST, "reconfigure_history"),
+        (SmhiApiConnectionError(), "cannot_connect"),
+        (SmhiApiResponseError("invalid"), "invalid_response"),
+    ],
+)
+async def test_options_longer_history_checks_station_coverage(
+    hass: HomeAssistant,
+    smhi_config_entry: MockConfigEntry,
+    temperature_station: Station,
+    wind_station: Station,
+    failure: int | Exception,
+    message: str,
+) -> None:
+    """Never silently change a station or save an unsupported longer interval."""
+    entry = smhi_config_entry
+    entry.add_to_hass(hass)
+    original = dict(entry.options)
+    flow = hass.config_entries.options
+    result = await flow.async_init(entry.entry_id)
+    updated = {**FEATURE_INPUT, CONF_COMPARISON_YEARS: ["30", "1"]}
+
+    def discover(parameter, _location, oldest_year):
+        assert oldest_year == datetime.now(LOCAL_TZ).year - 30
+        if isinstance(failure, Exception):
+            raise failure
+        if parameter == failure:
+            return []
+        return [temperature_station, wind_station]
+
+    with (
+        patch.object(hass.config_entries, "async_reload") as reload_entry,
+        patch.object(MetObsClient, "async_stations", side_effect=discover),
+    ):
+        result = await flow.async_configure(result["flow_id"], updated)
+        _assert_form(result, "init")
+        assert result["errors"] == {"base": message}
+        assert entry.options == original
+        reload_entry.assert_not_awaited()
+
+        with patch.object(
+            MetObsClient,
+            "async_stations",
+            return_value=[temperature_station, wind_station],
+        ) as stations:
+            result = await flow.async_configure(result["flow_id"], updated)
+        await hass.async_block_till_done()
+    assert stations.await_count == 4
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_COMPARISON_YEARS] == [1, 30]
+    reload_entry.assert_awaited_once_with(entry.entry_id)
+
+
+async def test_options_recheck_only_reenabled_station_for_longer_history(
+    hass: HomeAssistant,
+    smhi_config_entry: MockConfigEntry,
+    temperature_station: Station,
+) -> None:
+    """History may have been extended while one product was disabled."""
+    entry = smhi_config_entry
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        entry,
+        options={**FEATURE_INPUT, CONF_ENABLE_WIND: False, CONF_COMPARISON_YEARS: [30]},
+    )
+    flow = hass.config_entries.options
+    result = await flow.async_init(entry.entry_id)
+    with patch.object(
+        MetObsClient, "async_stations", return_value=[temperature_station]
+    ) as stations:
+        result = await flow.async_configure(
+            result["flow_id"], {**FEATURE_INPUT, CONF_COMPARISON_YEARS: ["30"]}
+        )
+    _assert_form(result, "init")
+    assert result["errors"] == {"base": "reconfigure_history"}
+    assert {call.args[0] for call in stations.await_args_list} == {
+        PARAM_WIND_SPEED,
+        PARAM_WIND_DIRECTION,
+        PARAM_WIND_GUST,
+    }
+    assert not entry.options[CONF_ENABLE_WIND]
+
+
 async def test_reconfigure_preserves_location_id_and_reloads(
     hass: HomeAssistant,
     smhi_config_entry: MockConfigEntry,
@@ -455,6 +661,10 @@ async def test_reconfigure_preserves_location_id_and_reloads(
 ) -> None:
     """Change location and stations without replacing the stable device identity."""
     smhi_config_entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(
+        smhi_config_entry,
+        data={**smhi_config_entry.data, CONF_WIND_STATION: 99999},
+    )
     old_location_id = smhi_config_entry.data[CONF_LOCATION_ID]
     reload_entry = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_reload", reload_entry)
@@ -498,7 +708,7 @@ async def test_reconfigure_preserves_location_id_and_reloads(
         patch.object(PthbvClient, "async_daily", AsyncMock(return_value={})),
     ):
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], COMPARISON_INPUT
+            result["flow_id"], {CONF_COMPARISON_YEARS: ["30"]}
         )
     _assert_form(result, "stations")
     result = await hass.config_entries.flow.async_configure(
@@ -515,6 +725,8 @@ async def test_reconfigure_preserves_location_id_and_reloads(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert smhi_config_entry.data[CONF_LOCATION_ID] == old_location_id
+    assert smhi_config_entry.options[CONF_COMPARISON_YEARS] == [30]
+    assert smhi_config_entry.data[CONF_WIND_STATION] == wind_station.station_id
     assert smhi_config_entry.data[CONF_NAME] == "Sommarstugan"
     assert smhi_config_entry.data[CONF_LATITUDE] == 58.0001
     assert smhi_config_entry.data[CONF_LONGITUDE] == 12.0001
